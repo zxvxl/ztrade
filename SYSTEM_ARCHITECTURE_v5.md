@@ -1077,28 +1077,209 @@ Trade 模型用途：
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                 │
 │  配置数据 → YAML 文件                                           │
+│  ├─ config/app.yaml            (全局配置)                      │
 │  ├─ config/exchanges/*.yaml    (交易所配置)                    │
 │  ├─ config/strategies/*.yaml   (策略配置)                      │
 │  └─ config/risk.yaml           (风控配置)                      │
 │                                                                 │
 │  交易数据 → SQLite (每交易所独立)                               │
-│  ├─ data/binance/trades.db                                     │
-│  ├─ data/okx/trades.db                                         │
-│  └─ data/bybit/trades.db                                       │
+│  ├─ data/{exchange}/trades.db                                  │
+│  │   ├─ trades 表      (成交记录)                              │
+│  │   ├─ orders 表      (订单记录)                              │
+│  │   ├─ signals 表     (信号记录)                              │
+│  │   └─ daily_stats 表 (每日统计)                              │
 │                                                                 │
-│  K线历史 → Parquet 文件                                         │
-│  ├─ data/candles/binance/BTCUSDT_1m.parquet                    │
-│  └─ data/candles/binance/BTCUSDT_1h.parquet                    │
+│  K线历史 → Parquet 文件 (按月分割)                              │
+│  └─ data/candles/{exchange}/{instrument}/{interval}/           │
+│      └─ {YYYY-MM}.parquet                                      │
 │                                                                 │
 │  实时数据 → Redis                                               │
-│  ├─ 实时 K 线缓存                                              │
-│  ├─ 实时持仓状态                                               │
-│  └─ Pub/Sub 事件推送                                           │
+│  ├─ rt:candle:*        (实时K线)                               │
+│  ├─ rt:position:*      (实时持仓)                              │
+│  ├─ rt:account:*       (实时账户)                              │
+│  ├─ cache:candles:*    (K线历史缓存)                           │
+│  ├─ sys:status:*       (系统状态)                              │
+│  └─ pub:*              (Pub/Sub 频道)                          │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-### 14.5 部署
+#### 14.4.1 SQLite 表结构
+
+```sql
+-- trades 表：成交记录
+CREATE TABLE trades (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_id        TEXT UNIQUE NOT NULL,
+    order_id        TEXT NOT NULL,
+    instrument      TEXT NOT NULL,
+    side            TEXT NOT NULL,      -- BUY/SELL
+    quantity        TEXT NOT NULL,      -- Decimal as TEXT
+    price           TEXT NOT NULL,
+    fee             TEXT NOT NULL,
+    fee_currency    TEXT NOT NULL,
+    realized_pnl    TEXT,
+    timestamp       TEXT NOT NULL,      -- ISO8601
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- orders 表：订单记录
+CREATE TABLE orders (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id        TEXT UNIQUE NOT NULL,
+    instrument      TEXT NOT NULL,
+    side            TEXT NOT NULL,
+    type            TEXT NOT NULL,      -- MARKET/LIMIT
+    trigger_type    TEXT NOT NULL DEFAULT 'NONE',
+    quantity        TEXT NOT NULL,
+    price           TEXT,
+    trigger_price   TEXT,
+    status          TEXT NOT NULL,
+    filled_qty      TEXT NOT NULL DEFAULT '0',
+    avg_price       TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+-- signals 表：信号记录
+CREATE TABLE signals (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id       TEXT UNIQUE NOT NULL,
+    instrument      TEXT NOT NULL,
+    direction       TEXT NOT NULL,      -- LONG/SHORT/CLOSE
+    entry_price     TEXT NOT NULL,
+    stop_loss       TEXT NOT NULL,
+    take_profit     TEXT,
+    risk_percent    TEXT NOT NULL,
+    source          TEXT NOT NULL,      -- INTERNAL/WEBHOOK
+    strategy_name   TEXT,
+    status          TEXT NOT NULL,      -- PENDING/APPROVED/REJECTED
+    reject_reason   TEXT,
+    order_id        TEXT,
+    timestamp       TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+-- daily_stats 表：每日统计
+CREATE TABLE daily_stats (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    date            TEXT NOT NULL,      -- YYYY-MM-DD (UTC)
+    instrument      TEXT NOT NULL,
+    realized_pnl    TEXT NOT NULL DEFAULT '0',
+    trade_count     INTEGER NOT NULL DEFAULT 0,
+    win_count       INTEGER NOT NULL DEFAULT 0,
+    loss_count      INTEGER NOT NULL DEFAULT 0,
+    updated_at      TEXT NOT NULL,
+    UNIQUE(date, instrument)
+);
+```
+
+#### 14.4.2 Redis 数据结构
+
+```
+实时数据 Key 规范: rt:{type}:{exchange}:{instrument}
+缓存数据 Key 规范: cache:{type}:{exchange}:{instrument}:{interval}
+系统状态 Key 规范: sys:{type}:{exchange}
+发布频道 规范:    pub:{type}:{exchange}
+
+主要 Key:
+├─ rt:candle:{exchange}:{instrument}:{interval}   (Hash: 实时K线)
+├─ rt:position:{exchange}:{instrument}            (Hash: 持仓)
+├─ rt:account:{exchange}                          (Hash: 账户)
+├─ cache:candles:{exchange}:{instrument}:{interval} (List: K线缓存)
+├─ sys:status:{exchange}                          (Hash: 系统状态)
+└─ pub:candle/position/order/signal/alert         (Pub/Sub 频道)
+```
+
+#### 14.4.3 配置文件结构
+
+```
+config/
+├─ app.yaml              # 全局配置 (Redis, WebAPI, 日志等)
+├─ exchanges/
+│   ├─ binance.yaml      # API密钥, 连接配置, 交易对列表
+│   ├─ okx.yaml
+│   └─ bybit.yaml
+├─ strategies/
+│   ├─ btc_trend.yaml    # 策略参数, 信号条件
+│   └─ eth_mean.yaml
+└─ risk.yaml             # 风控阈值 (账户级/交易对级)
+```
+
+### 14.5 错误处理
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        错误分类                                  │
+├─────────────────────────────────────────────────────────────────┤
+│  Level 1 - 临时错误（自动重试）                                 │
+│  ├─ 网络超时、限频、服务器繁忙、WebSocket断线、Redis中断        │
+│  └─ 处理: 指数退避重试 (1s→2s→4s→8s→16s)                       │
+│                                                                 │
+│  Level 2 - 业务错误（记录并跳过）                               │
+│  ├─ 余额不足、持仓不足、参数无效                                │
+│  └─ 处理: 记录日志，发布 REJECTED 事件                          │
+│                                                                 │
+│  Level 3 - 配置错误（启动失败）                                 │
+│  ├─ 配置格式错误、必填缺失、参数无效                            │
+│  └─ 处理: 启动时校验，失败则退出                                │
+│                                                                 │
+│  Level 4 - 严重错误（停止交易）                                 │
+│  ├─ API Key无效、IP被封、账户冻结、数据大差异                   │
+│  └─ 处理: 停止交易 + CRITICAL 告警                              │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+#### 14.5.1 重试策略
+
+```
+指数退避: delay = min(base × 2^attempt, max_delay) + jitter
+
+不同操作配置:
+├─ REST API:    max_retries=3,  max_delay=10s
+├─ WebSocket:   max_retries=∞,  max_delay=60s
+├─ Redis:       max_retries=∞,  max_delay=30s
+└─ 订单提交:    max_retries=3,  max_delay=5s
+
+幂等性: 使用 client_order_id 防止重复下单
+```
+
+#### 14.5.2 恢复机制
+
+```
+进程启动恢复流程:
+1. 加载配置 → 2. 连接Redis → 3. 连接交易所
+4. 同步账户/持仓 → 5. 检查未完成订单 → 6. 计算当日统计
+7. 判断HALTED → 8. 预热K线 → 9. 初始化策略 → 10. 开始运行
+
+WebSocket断线恢复:
+1. 指数退避重连 → 2. 重新订阅频道
+3. 同步持仓账户 → 4. 补充缺失K线 → 5. 查询订单状态变化
+
+数据不一致恢复:
+差异 < 1%:  自动修正 + INFO日志
+差异 1-10%: 自动修正 + WARNING告警
+差异 > 10%: 暂停交易 + CRITICAL告警 + 等人工确认
+```
+
+#### 14.5.3 告警机制
+
+```
+告警级别:
+├─ INFO:     订单成交、持仓变化
+├─ WARNING:  连续亏损、小数据差异、连接恢复
+├─ ERROR:    订单失败、连接中断
+└─ CRITICAL: HALTED触发、API失效、大数据差异
+
+告警通道:
+├─ 日志文件      (所有级别)
+├─ Redis Pub/Sub (WARNING+) → WebAPI → 前端
+└─ Webhook       (ERROR+，可选) → 钉钉/飞书/Telegram
+
+告警抑制: 相同告警 5 分钟内不重复
+```
+
+### 14.6 部署
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -1108,34 +1289,1000 @@ Trade 模型用途：
 │  容器化: Docker + Docker Compose                                │
 │                                                                 │
 │  服务组成:                                                      │
-│  ├─ redis          (缓存和消息)                                │
-│  ├─ webapi         (FastAPI 服务)                              │
-│  ├─ trader-binance (Binance 交易进程)                          │
-│  ├─ trader-okx     (OKX 交易进程)                              │
-│  └─ frontend       (前端静态文件，Nginx)                       │
+│  ├─ redis          (缓存和消息，端口6379)                      │
+│  ├─ webapi         (FastAPI服务，端口8000)                     │
+│  ├─ trader-binance (Binance交易进程)                           │
+│  ├─ trader-okx     (OKX交易进程，可选)                         │
+│  └─ frontend       (Nginx，端口80)                             │
+│                                                                 │
+│  启动依赖: redis → trader-* → webapi → frontend                │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+#### 14.6.1 项目目录结构
+
+```
+z-trade/
+├─ docker-compose.yml         # 服务编排
+├─ Dockerfile.webapi          # WebAPI镜像
+├─ Dockerfile.trader          # Trader镜像
+├─ nginx.conf                 # Nginx配置
+├─ requirements.txt           # Python依赖
+├─ .env                       # 环境变量 (API Keys，不入库)
+│
+├─ config/                    # 配置文件
+│   ├─ app.yaml              # 全局配置
+│   ├─ risk.yaml             # 风控配置
+│   ├─ exchanges/            # 交易所配置
+│   └─ strategies/           # 策略配置
+│
+├─ src/                       # 源码
+│   ├─ common/               # 公共模块
+│   ├─ trader/               # 交易进程
+│   │   ├─ main.py
+│   │   ├─ event_bus.py
+│   │   ├─ data_engine.py
+│   │   ├─ signal_engine.py
+│   │   ├─ risk_engine.py
+│   │   ├─ execution_engine.py
+│   │   ├─ portfolio.py
+│   │   └─ adapters/
+│   ├─ webapi/               # WebAPI服务
+│   │   ├─ main.py
+│   │   └─ routers/
+│   └─ strategies/           # 策略实现
+│
+├─ data/                      # 数据目录
+│   ├─ {exchange}/trades.db  # SQLite
+│   └─ candles/              # Parquet
+│
+├─ logs/                      # 日志目录
+├─ frontend/                  # 前端项目
+└─ tests/                     # 测试
+```
+
+#### 14.6.2 健康检查
+
+```
+WebAPI 端点: GET /health
+├─ 检查 Redis 连接
+├─ 检查各 Trader 心跳 (sys:status:{exchange})
+└─ 心跳超时 60s 判定异常
+
+Trader 心跳: 每 30s 更新 Redis
+
+Docker 健康检查: 内置 healthcheck 配置
+```
+
+#### 14.6.3 日志管理
+
+```
+日志配置 (loguru):
+├─ 控制台:  彩色输出，INFO+
+├─ 文件:    {service}.log，轮转100MB，保留30天
+└─ JSON:    {service}.json，WARNING+，便于日志收集
+
+日志目录: logs/
+├─ webapi.log
+├─ binance.log
+└─ okx.log
+```
+
+### 14.7 风控规则详细设计
+
+#### 14.7.1 规则总览
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                      风控规则体系 (8条)                          │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│  交易对级 (Instrument):                                         │
+│  ├─ R1: 单品种最大仓位      (默认 30%)                         │
+│  ├─ R2: 单品种最大亏损      (默认 3%)                          │
+│  ├─ R3: 单笔最大风险        (默认 2%)                          │
+│  └─ R4: 开仓频率限制        (默认 5次/分钟)                    │
+│                                                                 │
+│  账户级 (Account):                                              │
+│  ├─ R5: 最大保证金占用      (默认 80%)                         │
+│  ├─ R6: 当日最大亏损        (默认 5%, 触发HALTED)              │
+│  ├─ R7: 总浮动亏损上限      (默认 10%)                         │
+│  └─ R8: 清算距离预警        (默认 20%)                         │
+│                                                                 │
+│  执行顺序: R1→R4 (交易对级) → R5→R8 (账户级)                   │
+│  平仓信号: 跳过 R2, R6, R7 (允许止损平仓)                      │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+#### 14.7.2 核心规则说明
+
+```
+R1 单品种最大仓位:
+  检查: new_position_value ≤ account.balance × 30%
+  调整: 超限时可缩减仓位 (≤20%)
+
+R5 最大保证金占用:
+  检查: total_margin ≤ account.balance × 80%
+  调整: 超限时可缩减仓位 (≤20%)
+
+R6 当日最大亏损 (HALTED):
+  计算: 已实现亏损 + 未实现亏损
+  触发: 总亏损 > account.balance × 5%
+  效果: 拒绝所有新开仓，发送 CRITICAL 告警
+  恢复: UTC 00:00 自动恢复 或 手动确认
+
+R4 开仓频率限制:
+  检查: 过去60秒内该品种开仓次数 < 5
+  用途: 防止策略异常导致频繁下单
+```
+
+#### 14.7.3 告警阈值
+
+```
+当日亏损:
+├─ 50% (2.5%): WARNING
+├─ 80% (4.0%): ERROR
+└─ 100% (5.0%): CRITICAL + HALTED
+
+连续亏损:
+├─ 3 笔: WARNING
+└─ 5 笔: ERROR
+```
+
+### 14.8 策略接口设计
+
+#### 14.8.1 策略基类
+
+```python
+class Strategy(ABC):
+    """策略基类，所有策略必须继承"""
+
+    # === 必须实现 ===
+    @abstractmethod
+    def on_candle(self, candle: Candle) -> Optional[Signal]:
+        """K线更新回调，返回交易信号或None"""
+        pass
+
+    @abstractmethod
+    def calculate_indicators(self) -> None:
+        """计算技术指标，存储到 self._indicators"""
+        pass
+
+    # === 可选实现 ===
+    def on_init(self, candles: List[Candle]) -> None:
+        """初始化，加载历史K线"""
+        pass
+
+    def on_position_update(self, position: Position) -> None:
+        """持仓更新回调"""
+        pass
+
+    def on_order_filled(self, order: dict) -> None:
+        """订单成交回调"""
+        pass
+
+    def on_order_rejected(self, order: dict, reason: str) -> None:
+        """订单拒绝回调"""
+        pass
+```
+
+#### 14.8.2 核心数据结构
+
+```python
+@dataclass
+class Signal:
+    """交易信号"""
+    instrument: str           # 交易对
+    direction: Direction      # LONG | SHORT | CLOSE
+    entry_price: Decimal      # 入场价
+    stop_loss: Decimal        # 止损价
+    take_profit: Decimal      # 止盈价 (可选)
+    risk_percent: Decimal     # 风险比例 (默认 2%)
+    reason: str               # 信号原因
+
+@dataclass
+class Candle:
+    """K线数据"""
+    timestamp: int
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: Decimal
+
+@dataclass
+class Position:
+    """持仓信息"""
+    instrument: str
+    side: str                 # LONG | SHORT | NONE
+    quantity: Decimal
+    entry_price: Decimal
+    unrealized_pnl: Decimal
+```
+
+#### 14.8.3 策略生命周期
+
+```
+1. 加载:   读取 config → 导入策略类 → 实例化
+2. 初始化: 查询历史K线 → on_init(candles)
+3. 运行:   CandleEvent → on_candle() → Signal/None
+           PositionEvent → on_position_update()
+           OrderEvent → on_order_filled/rejected()
+4. 停止:   停止回调，持仓保留
+```
+
+#### 14.8.4 策略配置示例
+
+```yaml
+# config/strategies/btc_trend.yaml
+strategy:
+  name: "btc_trend"
+  type: "TrendStrategy"      # 策略类名
+  instrument: "BTCUSDT"
+
+parameters:
+  fast_ma_period: 10
+  slow_ma_period: 20
+  atr_period: 14
+  atr_multiplier: 2.0
+  risk_percent: 0.02
+
+data:
+  intervals: ["5m"]
+  history_length: 100
+```
+
 ---
 
-## 待讨论内容
+## 设计完成总结
 
-以下内容待后续讨论确认：
+所有待讨论内容已完成设计：
 
 - [x] 各模块详细职责边界（DO / DON'T）✓ 已确认
 - [x] 事件设计审查与修正 ✓ 已确认（6类→5类，移除AnalysisEvent）
 - [x] 数据模型补充 ✓ 已确认（增加Trade模型，共7个）
 - [x] 各模块工作流程 ✓ 已确认
 - [x] 技术栈选型 ✓ 已确认
-- [ ] 数据存储方案细节
-- [ ] 错误处理和恢复机制
-- [ ] 部署架构细节
-- [ ] 风控规则详细设计（具体阈值和处理逻辑）
-- [ ] 策略接口设计（Strategy 需要实现哪些方法）
+- [x] 数据存储方案细节 ✓ 已确认
+- [x] 错误处理和恢复机制 ✓ 已确认
+- [x] 部署架构细节 ✓ 已确认
+- [x] 风控规则详细设计 ✓ 已确认
+- [x] 策略接口设计 ✓ 已确认
 
 ---
 
-*文档版本: v5.0*
-*最后更新: 2025-11-30*
-*状态: 讨论中*
+## 十五、回测引擎设计 (P0-1)
+
+### 15.1 回测架构
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                        回测引擎架构                                  │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │                    BacktestEngine                            │   │
+│  │  · 管理回测生命周期                                          │   │
+│  │  · 协调各组件                                                │   │
+│  │  · 生成回测报告                                              │   │
+│  └─────────────────────────────────────────────────────────────┘   │
+│                              │                                       │
+│       ┌──────────────────────┼──────────────────────┐               │
+│       ▼                      ▼                      ▼               │
+│  ┌──────────┐         ┌──────────┐          ┌──────────┐           │
+│  │Simulated │         │ Matching │          │   Fee    │           │
+│  │  Clock   │         │  Engine  │          │  Model   │           │
+│  ├──────────┤         ├──────────┤          ├──────────┤           │
+│  │·时间推进 │         │·订单撮合 │          │·手续费   │           │
+│  │·事件调度 │         │·滑点模拟 │          │·资金费率 │           │
+│  └──────────┘         └──────────┘          └──────────┘           │
+│                                                                      │
+│  数据流: Parquet → DataEngine → SignalEngine → RiskEngine →        │
+│         MatchingEngine → Portfolio                                  │
+│                                                                      │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 15.2 模拟时钟 (SimulatedClock)
+
+```
+职责：
+· 管理回测时间，提供 now() 接口
+· 驱动事件按时间顺序执行
+· 确保所有组件使用统一时间源
+
+时间推进方式：事件驱动
+· 按 K 线时间戳顺序推进
+· 处理完当前时间点所有事件后，推进到下一时间点
+```
+
+### 15.3 撮合引擎 (MatchingEngine)
+
+#### 15.3.1 成交价格模拟
+
+```
+市价单:
+· 使用下一根 K 线的 Open 价格 + 滑点
+
+限价单:
+· 检查 K 线价格范围是否触及限价
+· 触及则在限价成交
+
+止损单:
+· 检查 K 线价格范围是否穿越触发价
+· 穿越则按 触发价 + 滑点 成交
+```
+
+#### 15.3.2 OHLC 价格遍历顺序
+
+```
+保守策略 (默认): High → Low → Close
+
+逻辑：
+1. 先检查 High，可能触发多头止损
+2. 再检查 Low，可能触发空头止损
+3. 最后 Close，确定最终价格
+
+优点：止损优先，更保守更安全
+```
+
+#### 15.3.3 滑点模型
+
+```python
+# 固定滑点模型 (默认)
+slippage = fixed_slippage  # 如 0.05%
+
+# 成交量相关滑点 (可选)
+slippage = (order_qty / bar_volume) ** 2 * price_impact
+```
+
+### 15.4 费用模型 (FeeModel)
+
+```
+交易手续费:
+· Maker: 0.02%
+· Taker: 0.04% (市价单默认)
+
+资金费率:
+· 从历史数据加载
+· 每 8 小时结算一次
+· 正费率: 多头支付，空头收取
+· 负费率: 空头支付，多头收取
+```
+
+### 15.5 关键设计决策
+
+| 决策项 | 决策 | 理由 |
+|--------|------|------|
+| 市价单成交价 | 下一根 Open + 滑点 | 避免未来数据偷看 |
+| 多周期聚合 | 运行时从 1m 聚合 | 确保与实盘一致 |
+| 止损/止盈优先级 | 止损优先 | 保守，更安全 |
+| 订单有效期 | 仅支持 GTC | 初期简化 |
+| 同 K 线多信号 | 按生成顺序执行 | 避免复杂度 |
+| EventBus | 同步实现 | 确保回测确定性 |
+
+---
+
+## 十六、止损单应急处理 (P0-2)
+
+### 16.1 双层保护机制
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                      止损双层保护                                    │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│  Layer 1: 交易所止损单 (主保护)                                      │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │ · 开仓成交后立即提交                                          │   │
+│  │ · 类型: STOP_MARKET                                          │   │
+│  │ · 参数: timeInForce=GTE_GTC, reduceOnly=true                 │   │
+│  │ · workingType=MARK_PRICE (防插针)                            │   │
+│  └─────────────────────────────────────────────────────────────┘   │
+│                              │                                       │
+│                              │ 提交失败                              │
+│                              ▼                                       │
+│  Layer 2: 本地止损监控 (备用)                                        │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │ · 实时监控价格                                                │   │
+│  │ · 价格触及止损 → 立即市价平仓                                │   │
+│  │ · 后台持续重试提交交易所止损单                               │   │
+│  └─────────────────────────────────────────────────────────────┘   │
+│                                                                      │
+│  关键原则: 止损失败不立即平仓，本地监控接管                         │
+│                                                                      │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 16.2 启动时未保护仓位处理
+
+```yaml
+startup:
+  unprotected_position_action: "ask"  # ask / close / keep
+
+# ask:   弹窗询问用户 (默认)
+# close: 立即平仓
+# keep:  保持现状并告警
+```
+
+### 16.3 止损提交时机与优先级
+
+```
+时机: on_fill 回调中立即提交，最高优先级
+
+执行顺序:
+1. 收到成交回报
+2. 更新持仓状态
+3. 提交止损单 ← 最高优先级
+4. 提交止盈单
+5. 其他操作
+```
+
+### 16.4 定期校验
+
+```
+频率: 每分钟
+
+检查项:
+· 每个持仓是否有对应止损单
+· 止损单状态是否正常 (ACTIVE)
+· 止损价格是否正确
+
+异常处理:
+· 止损单不存在 → 重新提交
+· 止损单状态异常 → 重新提交
+```
+
+---
+
+## 十七、多策略冲突规则 (P0-3)
+
+### 17.1 核心规则
+
+```
+唯一约束: (exchange, instrument_type, symbol) → 单策略
+
+示例:
+· (Binance, PERPETUAL, BTCUSDT) → 只能分配给一个策略
+· (OKX, PERPETUAL, BTCUSDT) → 可以分配给另一个策略 (不同交易所)
+```
+
+### 17.2 实现方式
+
+```
+时机: 配置加载时校验
+
+流程:
+1. 加载所有策略配置
+2. 提取每个策略的 (exchange, instrument_type, symbol) 列表
+3. 检查是否有重复
+4. 重复则启动失败，报错提示冲突
+
+初期不支持:
+· 运行时动态添加策略
+· 配置热重载
+```
+
+---
+
+## 十八、EventBus 详细设计 (P1-1)
+
+### 18.1 事件结构
+
+```python
+@dataclass
+class Event:
+    event_id: int              # 递增序号 (回测确定性)
+    event_type: str            # 事件类型
+    timestamp: int             # 纳秒时间戳
+    source: str                # 来源模块
+    data: Any                  # 事件数据
+```
+
+### 18.2 订阅机制
+
+```
+类型订阅: subscribe(event_type, handler, priority)
+通用订阅: subscribe_all(handler)  → 用于日志/监控
+
+订阅者优先级 (模块级):
+· CandleEvent:  DataEngine(1) → SignalEngine(2)
+· OrderEvent:   ExecutionEngine(1) → Portfolio(1) → RiskEngine(2)
+```
+
+### 18.3 实现变体
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                      EventBus 实现                                   │
+├──────────────────────────────┬──────────────────────────────────────┤
+│      LiveEventBus            │       BacktestEventBus               │
+├──────────────────────────────┼──────────────────────────────────────┤
+│ · asyncio 异步分发           │ · 同步顺序执行                       │
+│ · 用于实盘                   │ · 用于回测                           │
+│ · 允许并发处理               │ · 确保确定性 (相同输入→相同输出)     │
+└──────────────────────────────┴──────────────────────────────────────┘
+```
+
+### 18.4 异常处理
+
+```
+策略:
+· 单订阅者超时/异常不影响其他订阅者
+· 记录日志后继续执行
+· 累计错误达阈值则告警
+
+超时配置:
+· CandleEvent: 1s
+· OrderEvent: 5s
+· 其他: 3s
+```
+
+### 18.5 监控指标
+
+```
+· event_published_total     发布事件总数 (按类型)
+· event_queue_size          当前队列大小
+· event_process_latency_ms  事件处理延迟
+· event_handler_errors      处理器错误次数
+· event_handler_timeouts    处理器超时次数
+```
+
+---
+
+## 十九、WebSocket 断线 K线补全 (P1-2)
+
+### 19.1 断线恢复流程
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                     断线恢复完整流程                                  │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│  Phase 1: 检测断线                                                   │
+│  · WebSocket 连接断开                                                │
+│  · 心跳超时 (30秒无数据)                                             │
+│  · K线时间戳跳跃 (gap > 2 × interval)                                │
+│                                                                      │
+│  Phase 2: 进入保护模式                                               │
+│  · 标记 DataEngine 状态为 RECOVERING                                 │
+│  · 暂停 SignalEngine 信号生成                                        │
+│  · 保持 ExecutionEngine 正常 (现有订单继续跟踪)                      │
+│                                                                      │
+│  Phase 3: 重连 + 状态同步                                            │
+│  · WebSocket 重连                                                    │
+│  · REST 同步持仓状态 (最优先!)                                       │
+│  · REST 同步账户状态                                                 │
+│  · REST 查询未完成订单                                               │
+│                                                                      │
+│  Phase 4: K线数据补全                                                │
+│  · 计算缺失范围                                                      │
+│  · REST API 拉取缺失 K线                                             │
+│  · 去重 + 排序 + 注入缓存                                            │
+│                                                                      │
+│  Phase 5: 策略恢复                                                   │
+│  · 重新计算指标                                                      │
+│  · 恢复信号生成                                                      │
+│  · 不回放历史信号 (已过时)                                           │
+│                                                                      │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 19.2 断线时长分级处理
+
+```
+断线时长         处理方式
+─────────────────────────────────────────
+< 5min          正常补数据
+5-30min         WARNING + 补数据 + 暂停信号
+30-60min        ERROR + 进入 REDUCING 模式
+> 60min         CRITICAL + 进入 HALTED + 人工介入
+```
+
+### 19.3 关键设计决策
+
+| 决策项 | 决策 |
+|--------|------|
+| 补全触发时机 | 重连 + 定期检测 (60秒) |
+| 缺失期间策略 | 暂停信号生成 |
+| 补全失败处理 | 暂停该品种交易 |
+| 历史信号 | 不回放 |
+| 同步优先级 | 持仓 > 账户 > K线 |
+| 多周期处理 | 各周期独立判断补全 |
+
+---
+
+## 二十、止损/止盈 OCO 联动 (P1-3)
+
+### 20.1 订单类型配置
+
+```yaml
+execution:
+  stop_loss:
+    enabled: true
+    order_type: "STOP_MARKET"
+    working_type: "MARK_PRICE"    # 防插针
+    price_protect: true
+
+  take_profit:
+    enabled: true                 # 可配置关闭
+    order_type: "TAKE_PROFIT_MARKET"
+    working_type: "MARK_PRICE"
+```
+
+### 20.2 OCO 机制
+
+```
+方式: 交易所 GTE_GTC + 本地验证双重保障
+
+交易所行为 (使用 GTE_GTC + reduceOnly):
+· TP 或 SL 任一触发 → 自动取消另一个
+
+本地验证:
+· 监听 OrderEvent(FILLED)
+· 确认关联订单已取消
+· 如未取消则手动取消
+```
+
+### 20.3 订单关联管理
+
+```python
+@dataclass
+class PositionOrders:
+    position_id: str
+    instrument: str
+    entry_order_id: str
+    stop_loss_order_id: Optional[str]
+    take_profit_order_id: Optional[str]
+    status: str  # ACTIVE / CLOSED
+```
+
+### 20.4 完整生命周期
+
+```
+1. 开仓成交 → 创建 PositionOrders 记录
+2. 提交 SL → 更新 stop_loss_order_id
+3. 提交 TP → 更新 take_profit_order_id
+4. 任一平仓触发 → 取消另一个 → 标记 CLOSED
+5. 策略主动平仓 → 取消 SL + TP → 标记 CLOSED
+```
+
+### 20.5 边界情况
+
+| 场景 | 处理方式 |
+|------|---------|
+| 价格穿越止损价 (止损单被拒绝) | 立即市价平仓 |
+| 取消 SL 失败 | 重试3次，仍失败则告警 |
+| 策略主动平仓 | 平仓成功后取消所有关联订单 |
+| 网络延迟导致重复取消 | 幂等处理，忽略"订单不存在"错误 |
+
+---
+
+## 二十一、系统状态与熔断机制 (P2)
+
+### 21.1 系统状态机
+
+```
+┌──────────┐    正常     ┌──────────┐    风控触发    ┌──────────┐
+│ STARTING │ ─────────▶ │  ACTIVE  │ ─────────────▶ │ REDUCING │
+└──────────┘            └──────────┘                └──────────┘
+     │                       │                           │
+     │                       │ 严重问题                   │ 继续恶化
+     │                       ▼                           │
+     │                  ┌──────────┐                     │
+     │                  │  HALTED  │ ◀─────────────────┘
+     │                  └──────────┘
+     │                       │
+     │                       │ 人工恢复
+     ▼                       ▼
+┌──────────┐            ┌──────────┐
+│ STOPPED  │ ◀───────── │RECOVERING│
+└──────────┘  失败      └──────────┘
+
+状态说明:
+· STARTING:   启动中，同步状态
+· ACTIVE:     正常运行，允许所有操作
+· REDUCING:   只允许减仓，禁止新开仓
+· HALTED:     只允许取消订单，禁止所有交易
+· RECOVERING: 从异常恢复中
+· STOPPED:    完全停止
+```
+
+### 21.2 熔断触发条件
+
+```
+Level 1 → REDUCING (黄色预警):
+· 当日亏损达到 3%
+· 连续止损 3 次
+· WebSocket 断线 30-60 分钟
+· 订单连续失败 5 次
+
+Level 2 → HALTED (红色警报):
+· 当日亏损达到 5%
+· 连续止损 5 次
+· WebSocket 断线超过 60 分钟
+· API Key 失效 / 账户异常
+· 持仓数据与交易所差异 > 10%
+```
+
+### 21.3 连续止损计数规则
+
+```
+consecutive_losses 计数:
+· 止损触发: count += 1
+· 止盈触发: count = 0
+· 盈利平仓: count = 0
+· 亏损平仓: count += 1
+· UTC 00:00: count = 0
+```
+
+### 21.4 Kill Switch
+
+```
+触发方式:
+· 手动: POST /api/kill
+· 自动: 熔断条件达到 Level 2
+
+执行动作:
+1. 立即设置状态为 HALTED
+2. 取消所有挂单 (非止损单)
+3. 保留止损单 (保护现有仓位)
+4. 停止所有策略信号生成
+5. 发送 CRITICAL 告警
+6. 记录完整状态快照
+
+可选 (配置决定):
+· close_all_positions: false (默认保留仓位)
+```
+
+### 21.5 恢复流程检查清单
+
+```
+Phase 1: 问题诊断 (人工)
+□ 识别触发 HALTED 的根本原因
+□ 确认问题已解决或缓解
+□ 评估当前市场状况
+
+Phase 2: 系统检查 (自动)
+□ WebSocket 连接正常
+□ REST API 可访问
+□ Redis 连接正常
+□ 账户状态同步
+□ 持仓状态同步 (差异 < 1%)
+□ 止损单状态验证
+□ K线数据检查
+
+Phase 3: 恢复执行
+□ 人工确认: POST /api/recover
+□ 状态转换: HALTED → RECOVERING → ACTIVE
+□ 恢复后 30 分钟加强监控
+```
+
+### 21.6 恢复保护机制
+
+```yaml
+recovery:
+  cooldown_minutes: 30          # 冷却期 (5分钟内再触发需等待)
+  conservative_mode: true       # 保守模式
+  conservative_duration_min: 30 # 保守模式持续时长 (REDUCING)
+```
+
+---
+
+## 二十二、监控指标体系 (P2)
+
+### 22.1 指标分级实现
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│  P0 - 首发必须 (Day 1) - 9个指标                                    │
+├─────────────────────────────────────────────────────────────────────┤
+│ 系统状态:                                                           │
+│ · trading_state              交易状态 (核心)                        │
+│ · websocket_state            WebSocket 连接状态                     │
+│ · process_uptime_seconds     进程运行时长                           │
+│                                                                     │
+│ 风控核心:                                                           │
+│ · daily_pnl_percent          当日盈亏% (熔断依据)                  │
+│ · open_positions_count       持仓数量                               │
+│ · margin_used_percent        保证金使用率                           │
+│ · consecutive_losses         连续亏损次数                           │
+│                                                                     │
+│ 执行核心:                                                           │
+│ · order_submit_total         订单提交数                             │
+│ · order_submit_success_rate  订单成功率                             │
+├─────────────────────────────────────────────────────────────────────┤
+│  P1 - 重要 (2周内) - 7个指标                                        │
+├─────────────────────────────────────────────────────────────────────┤
+│ · candle_lag_seconds         K线延迟                               │
+│ · websocket_reconnect_total  重连次数                               │
+│ · order_submit_latency_ms    订单延迟 (P95)                         │
+│ · stop_loss_trigger_total    止损触发次数                           │
+│ · slippage_percent           滑点百分比                             │
+│ · unrealized_pnl             未实现盈亏                             │
+│ · liquidation_distance       清算距离                               │
+├─────────────────────────────────────────────────────────────────────┤
+│  P2 - 增强 (1个月内) - 7个指标                                      │
+├─────────────────────────────────────────────────────────────────────┤
+│ · event_queue_size           事件队列大小                           │
+│ · event_process_latency_ms   事件处理延迟                           │
+│ · candle_gap_total           K线缺失次数                           │
+│ · order_fill_rate            订单成交率                             │
+│ · signal_generated_total     信号生成数                             │
+│ · risk_check_reject_total    风控拒绝数                             │
+│ · max_drawdown_percent       最大回撤                               │
+├─────────────────────────────────────────────────────────────────────┤
+│  P3 - 优化 (后续迭代)                                               │
+├─────────────────────────────────────────────────────────────────────┤
+│ · process_memory_bytes       内存使用                               │
+│ · process_cpu_percent        CPU 使用率                             │
+│ · win_rate                   胜率                                   │
+│ · profit_factor              盈亏比                                 │
+│ · average_trade_duration     平均持仓时长                           │
+│ · 其他细化指标...                                                   │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 22.2 告警规则
+
+```
+INFO:
+· 订单成交
+· 持仓变化
+· 系统启动/停止
+
+WARNING:
+· candle_lag_seconds > 60
+· event_queue_size > 500
+· consecutive_losses >= 3
+· daily_pnl_percent < -3%
+· margin_used_percent > 60%
+· websocket_reconnect in 1h > 3
+· order_submit_latency P95 > 2000ms
+
+ERROR:
+· websocket_state == 0 for > 5min
+· order_reject_total in 1h > 10
+· slippage_percent > 1%
+· consecutive_losses >= 5
+· daily_pnl_percent < -4%
+· candle_gap detected
+
+CRITICAL → 触发 HALTED:
+· daily_pnl_percent <= -5%
+· websocket_state == 0 for > 60min
+· liquidation_distance_percent < 10%
+· api_key_invalid
+· position_mismatch > 10%
+
+告警抑制: 相同告警 5 分钟内不重复
+```
+
+### 22.3 指标存储
+
+```
+实时数据: Redis (内存)
+历史数据: SQLite (定期持久化，每5分钟)
+
+用途:
+· 实时: Dashboard 显示
+· 历史: 事后分析问题
+```
+
+---
+
+## 二十三、资金费率处理 (P2)
+
+### 23.1 阈值定义
+
+```
+资金费率阈值 (每 8 小时):
+· normal:   |rate| < 0.03%   正常
+· warning:  |rate| >= 0.03%  警告
+· high:     |rate| >= 0.05%  高费率
+· extreme:  |rate| >= 0.1%   极端
+```
+
+### 23.2 告警规则
+
+```
+告警逻辑:
+· 持多仓 且 费率 > +threshold: 告警 (需支付)
+· 持空仓 且 费率 < -threshold: 告警 (需支付)
+· 无持仓: 仅记录，不告警
+
+预警时机:
+· 结算前 30 分钟检查预估费率
+· 如果预估费率过高，提前告警
+```
+
+### 23.3 配置
+
+```yaml
+risk:
+  funding_rate:
+    warning_threshold: 0.0003    # 0.03%
+    high_threshold: 0.0005       # 0.05%
+    extreme_threshold: 0.001     # 0.1%
+    pre_settlement_alert_min: 30 # 结算前30分钟预警
+    action: "warn"               # warn / reduce / close
+```
+
+---
+
+## 二十四、设计约束总结 (P2)
+
+### 24.1 交易约束
+
+```
+仓位模式:
+· 单向持仓 (One-way Mode)
+· 隔离保证金 (Isolated Margin)
+
+持仓规则:
+· 每品种单策略
+· 禁止加仓 (初期)
+· 全仓进出 (初期)
+
+订单规则:
+· GTC 订单为主
+· 市价单用于入场/出场
+· 条件单用于止损/止盈
+· 不支持限价入场 (初期)
+
+杠杆限制:
+· 默认最大 5x (可配置)
+· 清算距离要求 ≥ 20% (可配置)
+```
+
+### 24.2 技术约束
+
+```
+运行环境:
+· Python 3.11+
+· 单交易所单进程
+· 依赖 Redis
+· 依赖 SQLite
+
+性能约束:
+· 订单提交延迟 < 5s (正常 < 1s)
+· 事件处理延迟 < 100ms
+· 内存使用 < 1GB/进程
+```
+
+### 24.3 未来扩展预留
+
+```
+Phase 2:
+· 移动止损 (Trailing Stop)
+· 加仓/金字塔加仓
+· 部分平仓
+· 限价入场
+
+Phase 3:
+· 多策略同品种 (仓位分离)
+· 跨交易所套利
+· 全仓保证金模式
+```
+
+---
+
+## 附录 A: 设计讨论确认记录
+
+| 优先级 | 讨论项 | 状态 | 确认日期 |
+|--------|--------|------|---------|
+| P0-1 | 回测引擎详细设计 | ✅ 已确认 | 2025-12-01 |
+| P0-2 | 止损单失败应急处理 | ✅ 已确认 | 2025-12-01 |
+| P0-3 | 同交易对多策略冲突 | ✅ 已确认 | 2025-12-01 |
+| P1-1 | EventBus 事件处理顺序 | ✅ 已确认 | 2025-12-01 |
+| P1-2 | WebSocket 断线K线补全 | ✅ 已确认 | 2025-12-01 |
+| P1-3 | 止损/止盈 OCO 联动 | ✅ 已确认 | 2025-12-01 |
+| P2 | 极端情况/监控/约束 | ✅ 已确认 | 2025-12-01 |
+
+---
+
+*文档版本: v5.1*
+*最后更新: 2025-12-01*
+*状态: 设计完成*
