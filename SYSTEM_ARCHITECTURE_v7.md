@@ -1,6 +1,8 @@
 # Z-Trade 系统架构设计 v7.0
 
-> 本文档专注于系统骨架设计，明确组件划分和数据流向
+> 本文档是系统的完整架构设计，包含组件划分、数据流向、引擎设计等内容。
+>
+> **文档定位**：架构设计文档，供架构理解和开发参考。代码级设计（类图、方法签名）在 `docs/modules/` 中。
 
 ---
 
@@ -594,39 +596,2238 @@ reports/
 
 ```
 z-trade/
-├── Z-Trade 目标与诉求.txt        # 目标
-├── SYSTEM_ARCHITECTURE_v7.md     # 架构骨架（本文档）
+├── Z-Trade 目标与诉求.txt        # 项目目标
+├── SYSTEM_ARCHITECTURE_v7.md     # 架构设计（本文档）
 │
 ├── docs/
 │   ├── adr/                      # 架构决策记录
 │   │   ├── README.md             # ADR 索引
-│   │   └── xxx.md
+│   │   └── xxx.md                # "为什么这样决策"
 │   │
-│   ├── principles/               # 设计原则
-│   │   └── xxx.md
+│   ├── principles/               # 通用设计原则
+│   │   └── xxx.md                # 命名规范、日志规范、错误处理模式
 │   │
-│   └── modules/                  # 模块详细设计
-│       └── xxx.md
+│   ├── modules/                  # 模块代码级设计
+│   │   └── xxx.md                # 类图、方法签名（编码前创建）
+│   │
+│   └── templates/                # 文档模板
+│       ├── adr-template.md
+│       └── module-template.md
 ```
 
-### 8.2 ADR 索引
+### 8.2 文档职责
+
+| 文档 | 核心问题 | 内容 | 创建时机 |
+|------|----------|------|----------|
+| **v7 架构设计** | 系统怎么设计 | 组件划分、数据流、状态机、接口 | 架构阶段 |
+| **ADR** | 为什么这样决策 | 背景、替代方案、选择理由 | 重大决策时 |
+| **principles** | 通用规范 | 命名、日志、错误处理模式 | 架构阶段 |
+| **modules** | 代码怎么写 | 类图、方法签名、伪代码 | 编码前 |
+
+### 8.3 设计传递流程
+
+```
+架构设计 (v7)
+     │
+     │ 约束来源
+     ▼
+ADR (决策记录)
+     │
+     │ 引用约束
+     ▼
+代码级设计 (modules/)
+     │
+     │ 实现指导
+     ▼
+源代码
+```
+
+### 8.4 ADR 索引
 
 详见 [docs/adr/README.md](docs/adr/README.md)
 
 ---
 
-## 九、待设计内容
+## 九、配置管理
 
-以下内容待后续详细设计：
+### 9.1 配置分层
 
-- [ ] 进程启动/停止管理
-- [ ] 多 Node 状态汇总逻辑
-- [ ] 各引擎内部工作流程
-- [ ] 异常处理与恢复机制
-- [ ] 配置加载机制
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                           配置分层                                   │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│   ┌─────────────────────────────────────────────────────────────┐   │
+│   │  Layer 1: 环境配置 (.env)                                    │   │
+│   │  · API Key / Secret                                          │   │
+│   │  · Redis 地址                                                │   │
+│   │  · 运行模式 (live/paper/backtest)                            │   │
+│   │  特点: 敏感、不入库、启动时读取                               │   │
+│   └─────────────────────────────────────────────────────────────┘   │
+│                              │                                       │
+│                              ▼                                       │
+│   ┌─────────────────────────────────────────────────────────────┐   │
+│   │  Layer 2: 系统配置 (YAML)                                    │   │
+│   │  · 交易所列表、交易对列表                                     │   │
+│   │  · 策略定义（类型、交易对、周期）                             │   │
+│   │  · 风控规则结构                                               │   │
+│   │  特点: 结构性、版本控制、重启生效                             │   │
+│   └─────────────────────────────────────────────────────────────┘   │
+│                              │                                       │
+│                              ▼                                       │
+│   ┌─────────────────────────────────────────────────────────────┐   │
+│   │  Layer 3: 运行时配置 (SQLite + Redis)                        │   │
+│   │  · 风控阈值具体数值                                          │   │
+│   │  · 策略参数具体数值                                          │   │
+│   │  · 交易开关、告警开关                                        │   │
+│   │  特点: 可热更新、有持久化、有变更日志                         │   │
+│   └─────────────────────────────────────────────────────────────┘   │
+│                                                                      │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 9.2 配置分类表
+
+| Layer | 配置项 | 存储 | 可热更新 | 持久化 | 审计 |
+|-------|--------|------|----------|--------|------|
+| 1 | API Key/Secret | .env | ❌ | ✅ 文件 | ❌ |
+| 1 | Redis 地址 | .env | ❌ | ✅ 文件 | ❌ |
+| 1 | 运行模式 | .env | ❌ | ✅ 文件 | ❌ |
+| 2 | 交易所列表 | YAML | ❌ | ✅ 文件 | Git |
+| 2 | 策略定义 | YAML | ❌ | ✅ 文件 | Git |
+| 2 | 风控规则结构 | YAML | ❌ | ✅ 文件 | Git |
+| 3 | 风控阈值 | SQLite+Redis | ✅ | ✅ DB | ✅ |
+| 3 | 策略参数 | SQLite+Redis | ✅ | ✅ DB | ✅ |
+| 3 | 交易开关 | SQLite+Redis | ✅ | ✅ DB | ✅ |
+
+### 9.3 运行时配置读写流程
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                    运行时配置读写流程                                 │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│   写入流程:                                                          │
+│   ┌──────────┐    ┌──────────┐    ┌──────────┐    ┌──────────┐     │
+│   │  前端    │ ──▶│  WebAPI  │ ──▶│  SQLite  │ ──▶│  Redis   │     │
+│   └──────────┘    └────┬─────┘    │ (持久化) │    │ (缓存)   │     │
+│                        │          └──────────┘    └────┬─────┘     │
+│                        │                               │            │
+│                        │          写变更日志           │ Pub/Sub   │
+│                        ▼                               ▼            │
+│                   ┌──────────┐                  ┌──────────┐        │
+│                   │变更日志表│                  │  Node    │        │
+│                   │(审计)    │                  │ 热加载   │        │
+│                   └──────────┘                  └──────────┘        │
+│                                                                      │
+│   读取流程:                                                          │
+│   ┌──────────┐    ┌──────────┐    ┌──────────┐                     │
+│   │  Node    │ ──▶│  Redis   │ ──▶│ 返回配置 │                     │
+│   │ 启动/运行│    │ (缓存)   │    └──────────┘                     │
+│   └──────────┘    └────┬─────┘                                      │
+│                        │ 缓存未命中                                  │
+│                        ▼                                             │
+│                   ┌──────────┐                                      │
+│                   │  SQLite  │                                      │
+│                   │ (持久化) │                                      │
+│                   └──────────┘                                      │
+│                                                                      │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 9.4 首次启动处理
+
+```
+1. 读取 .env → 获取 API Key、Redis 地址
+2. 读取 YAML → 获取系统配置
+3. 检查 SQLite 是否有运行时配置
+   - 有 → 加载到 Redis
+   - 无 → 从 YAML 读取默认值 → 写入 SQLite → 同步到 Redis
+```
+
+### 9.5 配置文件结构
+
+```
+config/
+├── app.yaml                    # 全局静态配置
+│   ├── redis                   # Redis 连接
+│   ├── webapi                  # WebAPI 端口
+│   └── logging                 # 日志配置
+│
+├── exchanges/
+│   └── {exchange}.yaml         # 每个交易所一个文件
+│       ├── testnet             # 是否测试网
+│       └── symbols             # 交易对列表
+│
+├── strategies/
+│   └── {strategy}.yaml         # 每个策略一个文件
+│       ├── type                # 策略类型
+│       ├── exchange            # 所属交易所
+│       ├── symbol              # 交易对
+│       ├── interval            # K线周期
+│       └── parameters          # 策略参数（默认值）
+│
+├── risk.yaml                   # 风控配置（默认值）
+│
+└── webhook_routes.yaml         # Webhook 路由配置
+
+.env                            # 环境变量（不入库）
+├── BINANCE_API_KEY
+├── BINANCE_API_SECRET
+├── REDIS_URL
+└── MODE                        # live/paper/backtest
+```
+
+### 9.6 配置校验原则
+
+| 原则 | 说明 |
+|------|------|
+| 类型校验 | 每个配置项必须校验类型 |
+| 范围校验 | 数值配置必须有合理范围 |
+| 拒绝非法值 | 校验失败拒绝写入，返回错误 |
+| 默认值 | 每个配置项必须有默认值 |
 
 ---
 
-*文档版本: v7.1*
-*更新日期: 2025-12-03*
-*状态: 骨架定稿，含回测架构*
+## 十、进程生命周期管理
+
+### 10.1 进程状态
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    Trading Node 进程状态                         │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│      STARTING ──→ RUNNING ──→ STOPPING ──→ STOPPED              │
+│          │           │                        ▲                  │
+│          └───────────┴──────→ FAILED ─────────┘                  │
+│                                                                  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 10.2 启动依赖顺序
+
+```
+Redis → Trading Node(s) → WebAPI → Frontend
+```
+
+### 10.3 Trading Node 启动流程
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    Trading Node 启动流程                         │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│  步骤   内容                    失败处理                         │
+│  ────────────────────────────────────────────────────────────    │
+│  1      加载配置                exit(2)，不重启                  │
+│  2      连接 Redis              重试 3 次 → exit(1)              │
+│  3      连接交易所 API/WS       重试 3 次 → exit(1)              │
+│  4      初始化引擎 (按顺序)     exit(1)                          │
+│         → MessageBus                                             │
+│         → DataEngine                                             │
+│         → Portfolio                                              │
+│         → RiskEngine                                             │
+│         → SignalEngine                                           │
+│         → ExecutionEngine                                        │
+│  5      注册 CommandHandler     -                                │
+│  6      状态 → RUNNING          -                                │
+│                                                                  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 10.4 Trading Node 停止流程
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    Trading Node 停止流程                         │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│  触发: SIGTERM / SIGINT / Redis SHUTDOWN 命令                    │
+│                                                                  │
+│  步骤   内容                    超时                             │
+│  ────────────────────────────────────────────────────────────    │
+│  1      状态 → STOPPING         -                                │
+│  2      停止引擎 (逆序)         每引擎 5s                        │
+│         → SignalEngine          停止生成信号                     │
+│         → ExecutionEngine       等待进行中操作                   │
+│         → RiskEngine                                             │
+│         → Portfolio                                              │
+│         → DataEngine            停止接收数据                     │
+│         → MessageBus                                             │
+│  3      关闭交易所连接          5s                               │
+│  4      关闭 Redis 连接         2s                               │
+│  5      状态 → STOPPED          -                                │
+│  6      exit(0)                                                  │
+│                                                                  │
+│  总超时: 45s，超时强制 exit(1)                                   │
+│                                                                  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 10.5 退出码约定
+
+| 退出码 | 含义 | 进程管理器行为 |
+|--------|------|---------------|
+| 0 | 正常停止 | 不重启 |
+| 1 | 可重试失败 | 重启，指数退避 |
+| 2 | 配置错误 | 不重启，需人工修复 |
+
+### 10.6 启动失败重试策略
+
+```
+重试间隔: 指数退避 (5s → 10s → 20s → 40s → ... → 5min 上限)
+最大重试: 10 次后停止重试，发送 CRITICAL 告警
+```
+
+### 10.7 健康检查机制
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        健康检查机制                              │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│  心跳 (被动):                                                    │
+│  · Node 每 10s 更新 state:{exchange}.heartbeat                   │
+│  · WebAPI 每 15s 检查                                            │
+│                                                                  │
+│  PING/PONG (主动确认):                                           │
+│  · 心跳超时 30s 后，WebAPI 发送 PING 命令                        │
+│  · Node 收到 PING，回复 PONG                                     │
+│  · 5s 内无 PONG → 判定 DEAD，触发告警                            │
+│                                                                  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 10.8 进程控制方式
+
+| 操作 | 方式 |
+|------|------|
+| 启动 | 进程管理器 (Docker/Supervisor) |
+| 停止 | Redis 命令 SHUTDOWN → 正常退出 exit(0) |
+| 重启 | Redis 命令 RESTART → exit(1) → 进程管理器自动拉起 |
+
+---
+
+## 十一、异常处理机制
+
+### 11.1 错误分类
+
+| 类型 | 示例 | 处理方式 |
+|------|------|----------|
+| RETRYABLE | 网络超时、限频、5xx | 发生处自动重试 |
+| NON_RETRYABLE | 余额不足、参数错误 | 记录日志 + 发布事件 |
+| FATAL | API Key 无效、IP 被封 | 停止进程 + CRITICAL 告警 |
+
+### 11.2 连接层异常处理
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    连接层 (ConnectionManager)                    │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│  连接类型          异常              处理                        │
+│  ─────────────────────────────────────────────────────────────  │
+│  行情 WebSocket    断开              指数退避重连                │
+│  私有 WebSocket    断开              指数退避重连（更高优先级）  │
+│  REST API          网络超时          重试 3 次                   │
+│  REST API          限频 (429)        等待 Retry-After 后重试    │
+│  REST API          API Key 无效      FATAL，停止进程            │
+│  Redis             断开              指数退避重连                │
+│                                                                  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 11.3 重试策略
+
+```
+公式: delay = min(base × 2^attempt, max_delay) + jitter
+jitter: 0-500ms 随机值
+
+场景              base    max_delay   max_retries
+─────────────────────────────────────────────────────────────
+私有 WebSocket    1s      30s         ∞
+行情 WebSocket    1s      60s         ∞
+Redis             1s      30s         ∞
+REST API          1s      10s         3
+订单提交          1s      5s          3
+
+幂等性: 订单使用 client_order_id
+```
+
+### 11.4 DEGRADED 状态规则
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    DEGRADED 状态规则                             │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│  触发条件 (任一满足):                                            │
+│  · 行情 WebSocket 断开 > 5 分钟                                  │
+│  · 私有 WebSocket 断开 > 2 分钟                                  │
+│  · K 线数据缺失 > 5 分钟                                         │
+│  · REST API 连续失败 > 3 次                                      │
+│                                                                  │
+│  允许操作:                                                       │
+│  · ✗ 生成新信号                                                  │
+│  · ✓ 跟踪现有订单                                                │
+│  · ✓ 触发止损                                                    │
+│  · ✓ 响应手动命令                                                │
+│                                                                  │
+│  退出条件 (全部满足):                                            │
+│  · 所有连接恢复                                                  │
+│  · 数据补全完成                                                  │
+│                                                                  │
+│  超时升级:                                                       │
+│  · DEGRADED > 30 分钟 → FAILED + CRITICAL 告警                  │
+│                                                                  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 11.5 告警机制
+
+```
+告警级别:
+· INFO:     连接恢复、状态变更
+· WARNING:  进入 DEGRADED、连接断开 > 1 分钟
+· ERROR:    重试失败、订单失败
+· CRITICAL: 进入 FAILED、FATAL 错误
+
+告警规则:
+· 异常发生: 立即告警
+· 异常持续: 每 5 分钟重复（含持续时长）
+· 异常恢复: 立即告警（恢复通知）
+
+告警通道:
+· Redis Pub/Sub → WebAPI → 前端 WebSocket
+· Webhook 外发 (ERROR+)
+```
+
+### 11.6 监控指标
+
+```
+state:{exchange}.connections = {
+  market_ws: "connected",
+  private_ws: "connected",
+  rest_api: "ok",
+  redis: "connected"
+}
+
+state:{exchange}.errors = {
+  last_error: "timeout",
+  last_error_at: 1701676800,
+  retry_count: 2
+}
+
+state:{exchange}.degraded_since = null  # 降级开始时间，null 表示正常
+```
+
+---
+
+## 十二、引擎设计
+
+### 12.1 MarketDataAdapter
+
+#### 12.1.1 系统位置
+
+```
+DataEngine
+     │
+     │ subscribe(symbol, intervals)
+     ▼
+MarketDataAdapter ◄────► 交易所 WebSocket
+     │
+     │ RawCandleEvent (symbol, interval, candle, is_closed)
+     ▼
+DataEngine
+```
+
+#### 12.1.2 职责边界
+
+| DO | DON'T |
+|----|-------|
+| 接收订阅请求 (symbol, intervals) | 不聚合 K 线 |
+| 建立/管理 WebSocket 连接 | 不缓存 K 线 |
+| 订阅交易所对应周期频道 | 不做业务逻辑 |
+| 规范化交易所数据格式 | |
+| 推送 RawCandleEvent | |
+| 断线重连后重新订阅 | |
+
+#### 12.1.3 接口定义
+
+```
+subscribe(symbol: str, intervals: List[str])
+  · 订阅指定交易对的指定周期
+  · 示例: subscribe("BTCUSDT", ["1m", "5m", "1h"])
+
+unsubscribe(symbol: str, intervals: List[str])
+  · 取消订阅（初期不使用，预留接口）
+
+on_reconnect()
+  · 断线重连后由 ConnectionManager 调用
+  · 重新订阅所有已注册的 (symbol, interval) 组合
+```
+
+#### 12.1.4 订阅管理
+
+```
+内部订阅表:
+subscriptions = {
+  "BTCUSDT": ["1m", "5m", "1h"],
+  "ETHUSDT": ["15m", "1h"],
+}
+
+交易所订阅格式转换 (Binance):
+· "BTCUSDT" + "1m" → "btcusdt@kline_1m"
+· "BTCUSDT" + "5m" → "btcusdt@kline_5m"
+```
+
+#### 12.1.5 设计原则
+
+| 原则 | 说明 |
+|------|------|
+| 按需订阅 | 只订阅策略需要的周期，不订阅全部 |
+| 格式统一 | 不同交易所数据规范化为统一格式 |
+| 重连自动重订阅 | 断线恢复后自动订阅之前的所有频道 |
+| 初期不支持动态取消 | 变更订阅需重启 Node |
+
+---
+
+### 12.2 CandleEvent 结构
+
+#### 12.2.1 RawCandleEvent (MarketDataAdapter → DataEngine)
+
+```
+{
+  "event_type": "RAW_CANDLE",
+  "symbol": "BTCUSDT",
+  "interval": "5m",
+  "candle": {
+    "open_time": 1701676800000,
+    "open": "43250.50",
+    "high": "43300.00",
+    "low": "43200.00",
+    "close": "43280.00",
+    "volume": "125.50",
+    "close_time": 1701677099999
+  },
+  "is_closed": true
+}
+```
+
+#### 12.2.2 CandleEvent (DataEngine → SignalEngine/Portfolio)
+
+```
+{
+  "event_type": "CANDLE",
+  "symbol": "BTCUSDT",
+  "interval": "5m",
+  "candle": {
+    "open_time": 1701676800000,
+    "open": Decimal("43250.50"),
+    "high": Decimal("43300.00"),
+    "low": Decimal("43200.00"),
+    "close": Decimal("43280.00"),
+    "volume": Decimal("125.50"),
+    "close_time": 1701677099999
+  },
+  "is_closed": true
+}
+```
+
+#### 12.2.3 字段说明
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| event_type | str | 事件类型标识 |
+| symbol | str | 交易对，如 "BTCUSDT" |
+| interval | str | K 线周期，如 "1m"/"5m"/"1h" |
+| candle | Candle | K 线数据对象 |
+| is_closed | bool | 是否已闭合 |
+
+| Candle 字段 | 类型 | 说明 |
+|-------------|------|------|
+| open_time | int | 开盘时间（毫秒时间戳） |
+| open | Decimal | 开盘价 |
+| high | Decimal | 最高价 |
+| low | Decimal | 最低价 |
+| close | Decimal | 收盘价 |
+| volume | Decimal | 成交量 |
+| close_time | int | 收盘时间（毫秒时间戳） |
+
+---
+
+### 12.2.4 SignalEvent
+
+信号事件，由 SignalEngine（内部策略）或 WebhookIn（外部信号）生成。
+
+```
+SignalEvent {
+  event_type: "SIGNAL"
+  signal_id: str              UUID，唯一标识
+  timestamp: int              生成时间（毫秒）
+  source: str                 "INTERNAL" | "EXTERNAL"
+
+  # 交易信息
+  symbol: str                 交易对 "BTCUSDT"
+  direction: str              "LONG" | "SHORT"
+  action: str                 "OPEN" | "CLOSE"
+
+  # 价格信息
+  entry_price: Decimal        入场价格（限价单使用）
+  stop_loss: Decimal          止损价格
+  take_profit: Decimal?       止盈价格（可选）
+
+  # 仓位信息
+  requested_qty: Decimal?     请求数量（外部信号）
+  risk_percent: Decimal?      风险百分比（内部信号，如 2%）
+
+  # 来源信息
+  strategy_name: str          策略名称
+  reason: str?                信号原因（可选）
+}
+```
+
+**SignalEvent 字段说明**
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| event_type | str | 固定值 "SIGNAL" |
+| signal_id | str | UUID，用于关联后续 OrderEvent |
+| timestamp | int | 信号生成时间戳 |
+| source | str | INTERNAL=内部策略，EXTERNAL=外部 Webhook |
+| symbol | str | 交易对 |
+| direction | str | 方向：LONG/SHORT |
+| action | str | 动作：OPEN=开仓，CLOSE=平仓 |
+| entry_price | Decimal | 入场价格 |
+| stop_loss | Decimal | 止损价格 |
+| take_profit | Decimal? | 止盈价格，可选 |
+| requested_qty | Decimal? | 外部信号指定的数量 |
+| risk_percent | Decimal? | 内部信号的风险百分比，RiskEngine 据此计算仓位 |
+| strategy_name | str | 策略标识 |
+| reason | str? | 信号产生的原因说明 |
+
+---
+
+### 12.2.5 OrderEvent
+
+订单事件，由 RiskEngine 和 ExecutionEngine 生成，流转于多个引擎之间。
+
+```
+OrderEvent {
+  event_type: "ORDER"
+  order_id: str               UUID，订单唯一标识
+  signal_id: str              关联的信号 ID
+  timestamp: int              事件时间（毫秒）
+
+  # 订单信息
+  symbol: str                 交易对
+  direction: str              "LONG" | "SHORT"
+  action: str                 "OPEN" | "CLOSE"
+  order_type: str             "MARKET" | "LIMIT"
+
+  # 数量信息
+  requested_qty: Decimal      信号请求数量
+  approved_qty: Decimal       风控批准数量
+  filled_qty: Decimal         已成交数量
+
+  # 价格信息
+  limit_price: Decimal?       限价（限价单）
+  filled_price: Decimal?      成交均价
+  stop_loss: Decimal          止损价格
+  take_profit: Decimal?       止盈价格
+
+  # 状态信息
+  status: str                 订单状态（见下表）
+  reject_reason: str?         拒绝原因
+  reject_rule: str?           触发的风控规则
+  exchange_order_id: str?     交易所订单 ID
+}
+```
+
+**OrderEvent 状态流转**
+
+```
+信号 → APPROVED → SUBMITTED → PARTIALLY_FILLED → FILLED
+         │            │              │
+         │            ▼              ▼
+         │        CANCELLED      CANCELLED
+         ▼
+     REJECTED
+```
+
+| 状态 | 说明 | 产生者 |
+|------|------|--------|
+| APPROVED | 风控通过 | RiskEngine |
+| REJECTED | 风控拒绝 | RiskEngine |
+| SUBMITTED | 已提交交易所 | ExecutionEngine |
+| PARTIALLY_FILLED | 部分成交 | ExecutionEngine |
+| FILLED | 完全成交 | ExecutionEngine |
+| CANCELLED | 已取消 | ExecutionEngine |
+
+**OrderEvent 字段说明**
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| order_id | str | 订单 UUID |
+| signal_id | str | 关联信号，用于追踪完整交易链路 |
+| requested_qty | Decimal | 信号原始请求数量 |
+| approved_qty | Decimal | 风控批准数量（可能被缩减） |
+| filled_qty | Decimal | 已成交数量 |
+| reject_reason | str? | 拒绝时的原因描述 |
+| reject_rule | str? | 触发的规则代码如 "R1", "R4" |
+| exchange_order_id | str? | 交易所返回的订单 ID |
+
+---
+
+### 12.3 DataEngine
+
+#### 12.3.1 系统位置
+
+```
+MarketDataAdapter
+     │
+     │ RawCandleEvent (symbol, interval)
+     ▼
+DataEngine ─────────────────────────────────┐
+     │                                      │
+     │ CandleEvent (is_closed=true)         │ CandleEvent
+     ▼                                      ▼
+SignalEngine                            Portfolio
+```
+
+#### 12.3.2 状态定义
+
+```
+INIT → WARMING → READY ←→ RECOVERING
+```
+
+| 状态 | 说明 |
+|------|------|
+| INIT | 初始化中 |
+| WARMING | 预热中，拉取历史 K 线 |
+| READY | 就绪，正常接收和分发 |
+| RECOVERING | 恢复中，补数据，暂停分发给 SignalEngine |
+
+#### 12.3.3 输入/输出
+
+| 类型 | 内容 | 来源/去向 |
+|------|------|-----------|
+| 输入 | RawCandleEvent (多周期) | MarketDataAdapter |
+| 输入 | 周期注册请求 | SignalEngine（启动时） |
+| 输入 | 历史 K 线 | ExchangeAdapter.get_candles() |
+| 输出 | CandleEvent (is_closed=true) | SignalEngine, Portfolio |
+| 输出 | get_candles() 查询结果 | SignalEngine |
+| 输出 | 订阅请求 | MarketDataAdapter |
+
+#### 12.3.4 职责边界
+
+| DO | DON'T |
+|----|-------|
+| 接收多周期 K 线 | 不计算技术指标 |
+| 维护多周期 K 线缓存 | 不做交易决策 |
+| 检查数据完整性 | 不发送订单 |
+| 检测缺失并触发补数据 | 不做风控检查 |
+| 预热（启动时拉取历史） | 不聚合 K 线（直接用交易所数据） |
+| 提供 get_candles() 查询接口 | 不做数据规范化（Adapter 做） |
+| 向 MarketDataAdapter 发起订阅 | |
+
+#### 12.3.5 设计原则
+
+| 原则 | 说明 |
+|------|------|
+| 直接使用交易所数据 | 每个周期直接订阅交易所，不做本地聚合 |
+| 按需订阅 | 只订阅策略实际需要的周期 |
+| 周期必须交易所支持 | 启动时校验，不支持则失败 |
+| 每周期独立预热 | 各周期并行拉取历史，互不影响 |
+| 每周期独立补数据 | 断线恢复时各周期独立补，某周期失败不影响其他 |
+| 只分发已闭合 K 线 | 策略逻辑基于确定数据，未闭合不稳定 |
+| 断线时暂停信号但不暂停价格 | 信号依赖完整数据，浮动盈亏需要实时价格 |
+| 缓存滚动淘汰 | 每周期保留最近 N 根 |
+| 初期不支持动态订阅 | 变更订阅需重启 Node |
+
+#### 12.3.6 订阅流程
+
+```
+启动时:
+
+SignalEngine                DataEngine              MarketDataAdapter
+     │                          │                          │
+     │ register(BTCUSDT,        │                          │
+     │   [1m,5m], history=100)  │                          │
+     │─────────────────────────▶│                          │
+     │                          │                          │
+     │ register(ETHUSDT,        │                          │
+     │   [15m], history=50)     │                          │
+     │─────────────────────────▶│                          │
+     │                          │                          │
+     │                          │ 汇总后订阅                │
+     │                          │─────────────────────────▶│
+     │                          │                          │ 订阅 WS 频道
+```
+
+#### 12.3.7 预热与失败处理
+
+```
+预热流程:
+1. 收集所有策略的周期需求
+2. 并行拉取各周期历史数据
+3. 处理拉取结果
+
+失败处理:
+┌────────────────────────────┬──────────────────────────────────┐
+│ 场景                       │ 处理                             │
+├────────────────────────────┼──────────────────────────────────┤
+│ 单周期拉取失败             │ 重试 3 次，指数退避              │
+│ 重试仍失败                 │ 标记该周期为 FAILED              │
+│ symbol 的任一周期 FAILED   │ 该 symbol 整体标记为不可用       │
+│ symbol 不可用              │ 相关策略不启动，WARNING 告警     │
+│ 所有 symbol 都不可用       │ Node 进入 FAILED 状态            │
+└────────────────────────────┴──────────────────────────────────┘
+
+示例:
+需求: BTCUSDT [1m, 5m], ETHUSDT [15m, 1h]
+预热结果:
+· BTCUSDT 1m  → 成功
+· BTCUSDT 5m  → 失败（重试 3 次仍失败）
+· ETHUSDT 15m → 成功
+· ETHUSDT 1h  → 成功
+处理:
+· BTCUSDT 整体不可用，相关策略不启动
+· ETHUSDT 正常，相关策略启动
+· 发送 WARNING: "BTCUSDT 5m 预热失败，相关策略未启动"
+```
+
+#### 12.3.8 组件关系
+
+| 组件 | 关系 |
+|------|------|
+| MarketDataAdapter | 上游，推送 RawCandleEvent；下游，接收订阅请求 |
+| SignalEngine | 下游 + 注册方，接收 CandleEvent |
+| Portfolio | 下游，订阅 CandleEvent 更新浮动盈亏 |
+| ExchangeAdapter | 调用 get_candles() 预热/补数据 |
+| ConnectionManager | 断线时通知进入 RECOVERING |
+
+#### 12.3.9 断线恢复
+
+```
+1. 状态 → RECOVERING
+2. 暂停向 SignalEngine 分发（Portfolio 仍接收）
+3. 各周期独立计算缺失范围
+4. 并行调用 ExchangeAdapter.get_candles() 补数据
+5. 去重 + 排序 + 注入缓存
+6. 状态 → READY，恢复分发
+
+断线补数据失败处理:
+· 单周期补数据失败 → 该 symbol 进入 DEGRADED
+· 重试成功后 → 恢复正常
+· 持续失败超 5 分钟 → 触发 DEGRADED 告警
+```
+
+---
+
+### 12.4 SignalEngine
+
+#### 12.4.1 系统位置
+
+```
+DataEngine                          WebhookIn (外部信号)
+     │                                   │
+     │ CandleEvent                       │ SignalEvent (source=EXTERNAL)
+     ▼                                   │
+SignalEngine                             │
+     │                                   │
+     │ SignalEvent (source=INTERNAL)     │
+     ▼                                   ▼
+RiskEngine ◄─────────────────────────────┘
+```
+
+#### 12.4.2 状态定义
+
+```
+INIT → LOADING → WARMING → READY ←→ PAUSED
+```
+
+| 状态 | 说明 | 触发条件 |
+|------|------|----------|
+| INIT | 初始化中 | 启动时 |
+| LOADING | 加载策略配置和实例化 | 配置加载完成 |
+| WARMING | 等待 DataEngine 预热 + 策略初始化 | 策略加载完成 |
+| READY | 就绪，正常生成信号 | DataEngine READY |
+| PAUSED | 暂停生成信号 | DataEngine RECOVERING |
+
+#### 12.4.3 输入/输出
+
+| 类型 | 内容 | 来源/去向 |
+|------|------|-----------|
+| 输入 | CandleEvent (is_closed=true) | DataEngine |
+| 输入 | PositionEvent | Portfolio（只读，判断开/平仓） |
+| 输入 | OrderEvent (FILLED/REJECTED) | ExecutionEngine（策略回调） |
+| 输入 | 历史 K 线 | DataEngine.get_candles() |
+| 输出 | SignalEvent (source=INTERNAL) | RiskEngine |
+| 输出 | 周期注册请求 | DataEngine（启动时） |
+
+#### 12.4.4 职责边界
+
+| DO | DON'T |
+|----|-------|
+| 加载和管理策略实例 | 不直接下单 |
+| 调用策略回调方法 | 不做风控检查 |
+| 路由 K 线到对应策略 | 不管理持仓（只读查询） |
+| 策略生命周期管理 | 不聚合 K 线（DataEngine 做） |
+| 发布 SignalEvent | 不接收外部信号（WebhookIn 做） |
+| 向 DataEngine 注册周期需求 | |
+| 检测交易对冲突 | |
+
+#### 12.4.5 设计原则
+
+| 原则 | 说明 |
+|------|------|
+| 一个引擎多个策略 | SignalEngine 是调度器，管理所有策略实例 |
+| 一个交易对一个策略 | 启动时检测冲突，同一品种不能有多个策略 |
+| 策略与引擎分离 | 策略是可插拔的逻辑单元，实现标准接口 |
+| 只读持仓 | 通过 PositionEvent 获取状态，不直接修改 |
+| 与 DataEngine 状态联动 | DataEngine RECOVERING 时自动 PAUSED |
+| 外部信号不经过 | WebhookIn 直接发给 RiskEngine |
+| 初期不支持热重载 | 策略变更需重启 Node |
+| 小周期优先 | 同一时刻多周期到达时，按周期从小到大回调 |
+
+#### 12.4.6 策略生命周期
+
+```
+1. 加载 (LOADING)
+   · 读取策略配置
+   · 检测交易对冲突
+   · 导入策略类
+   · 实例化策略对象
+   · 向 DataEngine 注册周期需求
+
+2. 初始化 (WARMING)
+   · 等待 DataEngine 预热完成
+   · 查询历史 K 线
+   · 调用 strategy.on_init(candles)
+   · 构建路由表
+
+3. 运行 (READY)
+   · CandleEvent → strategy.on_candle(candle)
+   · PositionEvent → strategy.on_position_update(position)
+   · OrderEvent(FILLED) → strategy.on_order_filled(order)
+   · OrderEvent(REJECTED) → strategy.on_order_rejected(order)
+
+4. 停止
+   · 调用 strategy.on_stop()
+   · 持仓保留（由 ExecutionEngine 继续跟踪）
+```
+
+#### 12.4.7 策略接口 (IStrategy)
+
+```
+配置属性:
+· name: str                    策略名称
+· symbol: str                  交易对
+· intervals: List[str]         需要的周期 ["1m", "5m"]
+· history_length: int          需要的历史 K 线数量
+
+生命周期方法:
+· on_init(candles)             初始化，接收历史 K 线
+· on_stop()                    停止时调用
+
+运行时回调:
+· on_candle(candle) → Signal?  收到 K 线，返回信号或 None
+· on_position_update(pos)      持仓变化通知
+· on_order_filled(order)       订单成交通知
+· on_order_rejected(order)     订单被拒通知
+
+查询方法（由 SignalEngine 注入）:
+· get_position(symbol)         查询当前持仓
+```
+
+#### 12.4.8 策略路由
+
+```
+路由表结构:
+strategy_map[symbol] → Strategy
+
+注意: 一个策略可能订阅多个周期，但一个 symbol 只对应一个策略
+
+收到 CandleEvent(symbol, interval, candle):
+1. strategy = strategy_map.get(symbol)
+2. if strategy is None → 忽略
+3. if interval not in strategy.intervals → 忽略
+4. strategy.on_candle(candle)
+```
+
+#### 12.4.9 组件关系
+
+| 组件 | 关系 |
+|------|------|
+| DataEngine | 上游，注册周期需求，接收 CandleEvent，查询历史 |
+| Portfolio | 订阅 PositionEvent（只读） |
+| ExecutionEngine | 订阅 OrderEvent（策略回调通知） |
+| RiskEngine | 下游，接收 SignalEvent |
+| WebhookIn | 无直接关系，外部信号直接发给 RiskEngine |
+
+#### 12.4.10 与 DataEngine 状态联动
+
+| DataEngine 状态 | SignalEngine 响应 |
+|-----------------|-------------------|
+| WARMING | 等待，保持 WARMING |
+| READY | 转为 READY，开始生成信号 |
+| RECOVERING | 转为 PAUSED，暂停生成信号 |
+| READY (恢复后) | 转为 READY，恢复生成信号 |
+
+---
+
+### 12.5 RiskEngine
+
+#### 12.5.1 系统位置
+
+```
+SignalEngine                  WebhookIn (外部信号)
+     │                             │
+     │ SignalEvent                 │ SignalEvent
+     │ (source=INTERNAL)           │ (source=EXTERNAL)
+     ▼                             ▼
+RiskEngine ◄───────────────────────┘
+     │
+     │ 查询 Portfolio（持仓、余额、保证金）
+     │
+     ├─────────────────────────────┐
+     │                             │
+     │ OrderEvent                  │ OrderEvent
+     │ (status=APPROVED)           │ (status=REJECTED)
+     ▼                             ▼
+ExecutionEngine              SignalEngine (回调通知)
+```
+
+#### 12.5.2 职责定义
+
+RiskEngine 是信号到订单的"守门人"，职责是：
+- 接收所有信号（内部 + 外部）
+- 按规则检查风险
+- 通过：发布 APPROVED 订单给 ExecutionEngine
+- 拒绝：发布 REJECTED 订单（通知 SignalEngine）
+- 缩减：调整数量后通过
+
+**RiskEngine 不做的事：**
+- 不计算仓位大小（PositionSizer 工具负责）
+- 不下单（ExecutionEngine 负责）
+- 不管理持仓（Portfolio 负责）
+- 不生成信号（SignalEngine 负责）
+
+#### 12.5.3 状态定义
+
+```
+INIT → READY ←→ HALTED
+```
+
+| 状态 | 说明 | 触发条件 |
+|------|------|----------|
+| INIT | 初始化中 | 启动时 |
+| READY | 正常运行，接收和检查信号 | 初始化完成 |
+| HALTED | 熔断状态，拒绝所有开仓 | R1 触发 |
+
+**HALTED 状态说明：**
+- HALTED 是计算状态，不持久化存储
+- 每次收到信号时，先检查 R1（当日亏损），满足则进入 HALTED
+- HALTED 时：拒绝所有开仓信号，但允许平仓
+- 次日 00:00 UTC 自动重置（当日亏损清零）
+
+#### 12.5.4 输入/输出
+
+| 类型 | 内容 | 来源/去向 |
+|------|------|-----------|
+| 输入 | SignalEvent (source=INTERNAL) | SignalEngine |
+| 输入 | SignalEvent (source=EXTERNAL) | WebhookIn |
+| 查询 | 账户余额、已用保证金 | Portfolio |
+| 查询 | 当前持仓（按品种、按方向） | Portfolio |
+| 查询 | 当日已实现盈亏 | Portfolio |
+| 查询 | 各品种当日盈亏 | Portfolio |
+| 输出 | OrderEvent (status=APPROVED) | ExecutionEngine |
+| 输出 | OrderEvent (status=REJECTED) | SignalEngine（回调通知） |
+
+#### 12.5.5 风控规则（8 条）
+
+**规则总览**
+
+| 规则 | 名称 | 阈值 | 动作 | 层级 |
+|------|------|------|------|------|
+| R1 | 当日亏损熔断 | 5% | HALTED + 拒绝 | 账户级 |
+| R2 | 单笔风险上限 | 2% | 缩减 | 单笔级 |
+| R3 | 单品种仓位上限 | 30% | 缩减 | 品种级 |
+| R4 | 单品种当日亏损 | 3% | 拒绝 | 品种级 |
+| R5 | 总保证金上限 | 80% | 缩减 | 账户级 |
+| R6 | 同向仓位上限 | 50% | 缩减 | 账户级 |
+| R7 | 最大杠杆限制 | 10x | 拒绝 | 单笔级 |
+| R8 | 清算距离预警 | 20% | 告警 | 账户级 |
+
+**R1: 当日亏损熔断**
+
+```
+触发条件: daily_realized_pnl / account_balance < -5%
+动作: 进入 HALTED，拒绝所有开仓信号
+恢复: 次日 00:00 UTC 自动重置
+```
+
+| 项目 | 说明 |
+|------|------|
+| 目的 | 防止单日巨额亏损 |
+| 计算 | 使用已实现盈亏，不含浮动 |
+| 示例 | 余额 10000，亏损 500 → 触发 |
+
+**R2: 单笔风险上限**
+
+```
+检查: position_risk / account_balance <= 2%
+position_risk = qty × (entry_price - stop_loss)
+动作: 超限则缩减数量
+```
+
+| 项目 | 说明 |
+|------|------|
+| 目的 | 限制单笔交易最大损失 |
+| 计算 | 根据止损距离计算风险金额 |
+| 缩减 | max_qty = balance × 2% / (entry - stop_loss) |
+| 最小值 | 缩减后 < $100 USDT 则拒绝 |
+
+**R3: 单品种仓位上限**
+
+```
+检查: (current_position + new_qty) × price / account_balance <= 30%
+动作: 超限则缩减数量
+```
+
+| 项目 | 说明 |
+|------|------|
+| 目的 | 避免单品种过度集中 |
+| 计算 | 当前持仓 + 新增仓位的名义价值 |
+| 缩减 | 缩减至上限允许的最大数量 |
+| 最小值 | 缩减后 < $100 USDT 则拒绝 |
+
+**R4: 单品种当日亏损**
+
+```
+检查: symbol_daily_pnl / account_balance >= -3%
+动作: 超限则拒绝该品种开仓
+```
+
+| 项目 | 说明 |
+|------|------|
+| 目的 | 防止单品种失控 |
+| 计算 | 该品种当日已实现盈亏 |
+| 拒绝 | 直接拒绝，不缩减 |
+| 恢复 | 次日 00:00 UTC 自动重置 |
+
+**R5: 总保证金上限**
+
+```
+检查: (used_margin + new_margin) / account_balance <= 80%
+new_margin = qty × price / leverage
+动作: 超限则缩减数量
+```
+
+| 项目 | 说明 |
+|------|------|
+| 目的 | 保留资金应对波动和追加保证金 |
+| 计算 | 当前已用保证金 + 新订单所需保证金 |
+| 缩减 | 缩减至可用保证金允许的最大数量 |
+| 最小值 | 缩减后 < $100 USDT 则拒绝 |
+
+**R6: 同向仓位上限**
+
+```
+检查: same_direction_exposure / account_balance <= 50%
+same_direction_exposure = 所有同方向持仓的名义价值之和
+动作: 超限则缩减数量
+```
+
+| 项目 | 说明 |
+|------|------|
+| 目的 | 防止高相关资产同向集中 |
+| 计算 | 所有 LONG 仓位或所有 SHORT 仓位的名义价值 |
+| 假设 | 加密货币高度相关，同向视为同一风险 |
+| 缩减 | 缩减至上限允许的最大数量 |
+| 最小值 | 缩减后 < $100 USDT 则拒绝 |
+
+**R7: 最大杠杆限制**
+
+```
+检查: position_size × price / margin <= max_leverage (10x)
+动作: 超限则拒绝
+```
+
+| 项目 | 说明 |
+|------|------|
+| 目的 | 避免过高杠杆带来的爆仓风险 |
+| 计算 | 实际杠杆 = 名义价值 / 保证金 |
+| 拒绝 | 直接拒绝，不自动调整杠杆 |
+| 说明 | 杠杆设置是策略决策，风控只检查不修改 |
+
+**R8: 清算距离预警**
+
+```
+检查: liquidation_distance >= 20%
+liquidation_distance = |current_price - liquidation_price| / current_price
+动作: 仅告警，不拒绝
+```
+
+| 项目 | 说明 |
+|------|------|
+| 目的 | 预警接近强平的风险 |
+| 数据源 | Portfolio 从交易所获取清算价格 |
+| 告警 | 发布 WARNING 级别告警 |
+| 不拒绝 | 不阻止交易，仅提醒 |
+
+#### 12.5.6 检查流程
+
+```
+收到 SignalEvent:
+
+1. 平仓信号 → 跳过所有检查 → 直接 APPROVED
+
+2. 开仓信号:
+   ┌─ R1: 当日亏损熔断 ─────── 触发 → HALTED + REJECTED
+   │
+   ├─ R4: 单品种当日亏损 ───── 触发 → REJECTED
+   │
+   ├─ R7: 最大杠杆限制 ─────── 触发 → REJECTED
+   │
+   ├─ R2: 单笔风险上限 ─────── 触发 → 缩减 qty
+   │
+   ├─ R3: 单品种仓位上限 ───── 触发 → 缩减 qty
+   │
+   ├─ R5: 总保证金上限 ─────── 触发 → 缩减 qty
+   │
+   ├─ R6: 同向仓位上限 ─────── 触发 → 缩减 qty
+   │
+   └─ R8: 清算距离预警 ─────── 触发 → 发告警（不阻止）
+
+3. 最终数量检查:
+   approved_qty < $100 USDT → REJECTED (min_effective_value)
+
+4. 通过所有检查 → APPROVED
+```
+
+**规则执行顺序说明：**
+- 先检查拒绝规则（R1, R4, R7），任一触发立即拒绝
+- 再检查缩减规则（R2, R3, R5, R6），依次缩减数量
+- 缩减后检查最小有效值（$100 USDT）
+- 最后执行告警规则（R8），只告警不阻止
+
+#### 12.5.7 PositionSizer 工具
+
+RiskEngine 使用 PositionSizer 计算仓位大小，但不持有其状态：
+
+```
+PositionSizer.calculate(
+  balance: Decimal,           账户余额
+  risk_percent: Decimal,      风险百分比 (如 2%)
+  entry_price: Decimal,       入场价格
+  stop_loss: Decimal,         止损价格
+  leverage: int               杠杆倍数
+) → Decimal                   返回建议数量
+
+计算公式:
+risk_amount = balance × risk_percent
+price_risk = |entry_price - stop_loss|
+qty = risk_amount / price_risk
+```
+
+#### 12.5.8 组件关系
+
+| 组件 | 关系 |
+|------|------|
+| SignalEngine | 上游，接收内部信号，发送 REJECTED 回调 |
+| WebhookIn | 上游，接收外部信号 |
+| Portfolio | 查询，获取余额、持仓、保证金、当日盈亏 |
+| ExecutionEngine | 下游，发送 APPROVED 订单 |
+| AlertPublisher | 发布 R8 预警告警 |
+
+#### 12.5.9 配置项
+
+```yaml
+risk:
+  rules:
+    R1_daily_loss_limit: 0.05        # 5%
+    R2_single_risk_limit: 0.02       # 2%
+    R3_symbol_position_limit: 0.30   # 30%
+    R4_symbol_daily_loss_limit: 0.03 # 3%
+    R5_total_margin_limit: 0.80      # 80%
+    R6_same_direction_limit: 0.50    # 50%
+    R7_max_leverage: 10              # 10x
+    R8_liquidation_warning: 0.20     # 20%
+
+  min_effective_value: 100           # $100 USDT
+
+  # 可选：禁用特定规则
+  disabled_rules: []                 # 如 ["R6", "R8"]
+```
+
+#### 12.5.10 日志与监控
+
+**关键日志点：**
+
+| 事件 | 级别 | 内容 |
+|------|------|------|
+| 信号接收 | INFO | signal_id, symbol, direction, qty |
+| 规则触发（缩减） | INFO | rule, original_qty, approved_qty |
+| 规则触发（拒绝） | WARNING | rule, reason |
+| HALTED 触发 | ERROR | daily_loss, threshold |
+| 订单批准 | INFO | order_id, approved_qty |
+
+**监控指标：**
+
+```
+state:{exchange}.risk = {
+  status: "READY" | "HALTED",
+  halted_since: null | timestamp,
+  daily_stats: {
+    signals_received: 100,
+    orders_approved: 80,
+    orders_rejected: 15,
+    orders_reduced: 5,
+    rejection_by_rule: {
+      R1: 2,
+      R4: 8,
+      R7: 5
+    }
+  }
+}
+```
+
+---
+
+### 12.6 ExecutionEngine
+
+#### 12.6.1 系统位置
+
+```
+RiskEngine
+     │
+     │ OrderEvent (status=APPROVED)
+     ▼
+ExecutionEngine ──────────────────────────────┐
+     │                                         │
+     │ 调用                                    │ OrderEvent (状态变更)
+     ▼                                         ▼
+ExchangeAdapter                           Portfolio, SignalEngine
+     │
+     │ 交易所订单更新 (WebSocket)
+     ▼
+ExecutionEngine
+```
+
+#### 12.6.2 职责定义
+
+ExecutionEngine 是订单的执行者，职责是：
+- 接收 APPROVED 订单，发送到交易所
+- 跟踪订单状态变更（成交、取消、失败）
+- 管理止损/止盈订单的设置
+- 处理订单失败重试
+- 处理限价单超时
+
+**ExecutionEngine 不做的事：**
+- 不做交易决策（SignalEngine 做）
+- 不做风控检查（RiskEngine 做）
+- 不管理持仓（Portfolio 做）
+- 不计算仓位大小（PositionSizer 做）
+
+#### 12.6.3 状态定义
+
+```
+INIT → READY ←→ DEGRADED
+```
+
+| 状态 | 说明 | 触发条件 |
+|------|------|----------|
+| INIT | 初始化中 | 启动时 |
+| READY | 正常运行 | 初始化完成，交易所连接正常 |
+| DEGRADED | 降级运行 | 私有 WebSocket 断开，只跟踪不发新单 |
+
+**DEGRADED 状态说明：**
+- 私有 WebSocket 断开时进入 DEGRADED
+- 拒绝新订单请求，返回 OrderEvent(REJECTED, reason="DEGRADED")
+- 继续跟踪已提交订单（通过 REST API 轮询）
+- 连接恢复后自动退出 DEGRADED
+
+#### 12.6.4 输入/输出
+
+| 类型 | 内容 | 来源/去向 |
+|------|------|-----------|
+| 输入 | OrderEvent (status=APPROVED) | RiskEngine |
+| 输入 | 交易所订单更新 | ExchangeAdapter (WebSocket) |
+| 输入 | CANCEL 命令 | CommandHandler |
+| 调用 | submit_order(), cancel_order() | ExchangeAdapter |
+| 输出 | OrderEvent (状态变更) | Portfolio, SignalEngine |
+
+#### 12.6.5 订单生命周期
+
+```
+RiskEngine                ExecutionEngine              交易所
+    │                           │                         │
+    │ OrderEvent(APPROVED)      │                         │
+    │──────────────────────────▶│                         │
+    │                           │                         │
+    │                           │ submit_order()          │
+    │                           │────────────────────────▶│
+    │                           │                         │
+    │                           │◄────────────────────────│
+    │                           │ 下单成功/失败            │
+    │                           │                         │
+    │ OrderEvent(SUBMITTED)     │                         │
+    │◄──────────────────────────│                         │
+    │                           │                         │
+    │                           │◄────────────────────────│
+    │                           │ 订单成交 (WebSocket)    │
+    │                           │                         │
+    │ OrderEvent(FILLED)        │                         │
+    │◄──────────────────────────│                         │
+```
+
+**订单状态流转：**
+
+```
+APPROVED
+    │
+    ├─ 发送成功 ──────────────────▶ SUBMITTED
+    │                                  │
+    │                                  ├─ 部分成交 ──▶ PARTIALLY_FILLED ─┐
+    │                                  │                                 │
+    │                                  ├─ 完全成交 ──▶ FILLED           │
+    │                                  │                                 │
+    │                                  ├─ 用户取消 ──▶ CANCELLED        │
+    │                                  │                                 │
+    │                                  └─ 超时取消 ──▶ CANCELLED        │
+    │                                                                    │
+    └─ 发送失败（重试耗尽）──────────▶ FAILED                            │
+                                                                         │
+                                       ◄────────────────────────────────┘
+                                       完全成交 ──▶ FILLED
+```
+
+#### 12.6.6 订单提交流程
+
+```
+收到 OrderEvent(APPROVED):
+
+1. 状态检查
+   · 当前状态 = DEGRADED → 返回 REJECTED(reason="DEGRADED")
+
+2. 创建内部订单
+   · 生成 client_order_id (用于幂等性)
+   · 记录订单到 pending_orders
+
+3. 调用交易所
+   · ExchangeAdapter.submit_order(order)
+   · 超时: 5 秒
+
+4. 处理响应
+   ┌─ 成功
+   │  · 记录 exchange_order_id
+   │  · 状态 → SUBMITTED
+   │  · 发布 OrderEvent(SUBMITTED)
+   │
+   └─ 失败
+      · RETRYABLE 错误 → 重试（最多 3 次，间隔 1s）
+      · NON_RETRYABLE 错误 → 状态 → FAILED
+      · 发布 OrderEvent(FAILED, reason)
+```
+
+#### 12.6.7 订单跟踪机制
+
+**主要方式：WebSocket 推送**
+
+```
+收到交易所订单更新:
+
+1. 匹配订单
+   · 通过 exchange_order_id 或 client_order_id 匹配
+   · 未匹配 → 忽略（可能是手动订单）
+
+2. 更新状态
+   ┌─ 部分成交
+   │  · 更新 filled_qty, filled_price
+   │  · 发布 OrderEvent(PARTIALLY_FILLED)
+   │
+   ├─ 完全成交
+   │  · 更新 filled_qty, filled_price
+   │  · 从 pending_orders 移除
+   │  · 发布 OrderEvent(FILLED)
+   │  · 如有止损/止盈 → 设置止损止盈订单
+   │
+   └─ 被取消
+      · 从 pending_orders 移除
+      · 发布 OrderEvent(CANCELLED)
+```
+
+**备用方式：REST 轮询**
+
+```
+当 WebSocket 断开时（DEGRADED）:
+
+每 5 秒:
+1. 调用 ExchangeAdapter.get_open_orders()
+2. 对比 pending_orders
+3. 更新状态变更的订单
+```
+
+#### 12.6.8 止损止盈管理
+
+**开仓成交后自动设置：**
+
+```
+OrderEvent(FILLED, action=OPEN) 后:
+
+1. 检查 signal 中的 stop_loss, take_profit
+
+2. 设置止损单
+   · 类型: STOP_MARKET
+   · 触发价: stop_loss
+   · 数量: filled_qty
+   · 方向: 反向
+
+3. 设置止盈单（如有）
+   · 类型: TAKE_PROFIT_MARKET
+   · 触发价: take_profit
+   · 数量: filled_qty
+   · 方向: 反向
+
+4. 记录关联
+   · position_id → [stop_order_id, tp_order_id]
+```
+
+**止损触发后清理止盈：**
+
+```
+止损单成交后:
+1. 检查关联的止盈单
+2. 调用 cancel_order() 取消止盈单
+```
+
+**持仓变化后调整：**
+
+```
+部分平仓后:
+1. 获取剩余持仓数量
+2. 修改止损/止盈订单数量
+   · 如交易所支持修改 → 调用 modify_order()
+   · 否则 → 取消旧单 + 创建新单
+```
+
+#### 12.6.9 限价单超时处理
+
+```
+配置:
+limit_order_timeout: 60s    # 限价单超时时间
+timeout_action: "CANCEL"    # CANCEL | MARKET
+
+超时处理流程:
+
+1. 定时检查 pending_orders
+   · 筛选: order_type=LIMIT & age > timeout
+
+2. 执行动作
+   ┌─ CANCEL
+   │  · 调用 cancel_order()
+   │  · 发布 OrderEvent(CANCELLED, reason="TIMEOUT")
+   │
+   └─ MARKET
+      · 取消限价单
+      · 创建市价单（剩余数量）
+      · 发布 OrderEvent(TIMEOUT_CONVERTED)
+```
+
+#### 12.6.10 重试策略
+
+| 错误类型 | 示例 | 处理 |
+|----------|------|------|
+| RETRYABLE | 网络超时、限频(429)、5xx | 重试 3 次，间隔 1s |
+| NON_RETRYABLE | 余额不足、参数错误 | 不重试，直接 FAILED |
+
+**幂等性保证：**
+
+```
+· 每个订单使用 client_order_id
+· 格式: {node_id}_{timestamp}_{random}
+· 重试时使用相同的 client_order_id
+· 交易所会拒绝重复的 client_order_id
+```
+
+#### 12.6.11 组件关系
+
+| 组件 | 关系 |
+|------|------|
+| RiskEngine | 上游，接收 APPROVED 订单 |
+| ExchangeAdapter | 调用，发送订单、接收更新 |
+| Portfolio | 下游，发送订单状态变更 |
+| SignalEngine | 下游，发送 FILLED/REJECTED 回调 |
+| CommandHandler | 接收手动取消命令 |
+
+#### 12.6.12 配置项
+
+```yaml
+execution:
+  # 订单提交
+  submit_timeout: 5000       # 提交超时 ms
+  submit_retries: 3          # 重试次数
+  retry_interval: 1000       # 重试间隔 ms
+
+  # 限价单超时
+  limit_order_timeout: 60    # 超时秒数
+  timeout_action: "CANCEL"   # CANCEL | MARKET
+
+  # DEGRADED 模式
+  polling_interval: 5000     # REST 轮询间隔 ms
+
+  # 止损止盈
+  auto_set_sl_tp: true       # 自动设置止损止盈
+```
+
+#### 12.6.13 日志与监控
+
+**关键日志点：**
+
+| 事件 | 级别 | 内容 |
+|------|------|------|
+| 订单接收 | INFO | order_id, symbol, qty, price |
+| 订单提交 | INFO | order_id, exchange_order_id |
+| 订单成交 | INFO | order_id, filled_qty, filled_price |
+| 订单失败 | WARNING | order_id, reason |
+| 重试 | INFO | order_id, attempt, error |
+| 超时取消 | WARNING | order_id, age |
+
+**监控指标：**
+
+```
+state:{exchange}.execution = {
+  status: "READY" | "DEGRADED",
+  pending_orders: 5,
+  daily_stats: {
+    orders_submitted: 100,
+    orders_filled: 85,
+    orders_cancelled: 10,
+    orders_failed: 5,
+    avg_fill_time_ms: 150,
+    retry_count: 8
+  }
+}
+```
+
+---
+
+### 12.7 Portfolio
+
+#### 12.7.1 系统位置
+
+```
+ExecutionEngine                           DataEngine
+     │                                         │
+     │ OrderEvent (FILLED)                     │ CandleEvent
+     ▼                                         ▼
+Portfolio ◄────────────────────────────────────┘
+     │
+     │ 查询接口
+     ├──────────────────────────────────────────┐
+     │                                          │
+     ▼                                          ▼
+RiskEngine (查询余额、持仓、保证金)      SignalEngine (查询持仓)
+     │
+     │ PositionEvent, AccountEvent
+     ▼
+WebAPI (状态展示)
+```
+
+#### 12.7.2 职责定义
+
+Portfolio 是账户和持仓的管理者，职责是：
+- 管理持仓状态（开仓、加仓、减仓、平仓）
+- 计算盈亏（已实现、未实现）
+- 计算保证金和可用余额
+- 与交易所状态同步
+- 发布 PositionEvent 和 AccountEvent
+
+**Portfolio 不做的事：**
+- 不做交易决策（SignalEngine 做）
+- 不发送订单（ExecutionEngine 做）
+- 不做风控审批（RiskEngine 做）
+- 不生成信号
+
+#### 12.7.3 状态定义
+
+```
+INIT → SYNCING → READY ←→ RECONCILING
+```
+
+| 状态 | 说明 | 触发条件 |
+|------|------|----------|
+| INIT | 初始化中 | 启动时 |
+| SYNCING | 同步中，从交易所拉取初始状态 | 开始初始化 |
+| READY | 正常运行 | 同步完成 |
+| RECONCILING | 对账中，检测到差异正在修正 | 状态校验发现差异 |
+
+#### 12.7.4 数据结构
+
+**Position（持仓）：**
+
+```
+Position {
+  symbol: str               交易对
+  direction: str            LONG | SHORT
+  qty: Decimal              持仓数量
+  entry_price: Decimal      开仓均价
+  leverage: int             杠杆倍数
+  margin: Decimal           保证金
+  unrealized_pnl: Decimal   未实现盈亏
+  liquidation_price: Decimal 清算价格
+  opened_at: int            开仓时间
+  updated_at: int           更新时间
+}
+```
+
+**Account（账户）：**
+
+```
+Account {
+  balance: Decimal          账户余额（含已实现盈亏）
+  available: Decimal        可用余额
+  used_margin: Decimal      已用保证金
+  unrealized_pnl: Decimal   总未实现盈亏
+  daily_realized_pnl: Decimal 当日已实现盈亏
+  updated_at: int           更新时间
+}
+```
+
+**SymbolDailyPnL（品种当日盈亏）：**
+
+```
+symbol_daily_pnl: Dict[str, Decimal]
+# 例: {"BTCUSDT": -150.00, "ETHUSDT": 80.00}
+# 用于 RiskEngine R4 规则检查
+```
+
+#### 12.7.5 输入/输出
+
+| 类型 | 内容 | 来源/去向 |
+|------|------|-----------|
+| 输入 | OrderEvent (FILLED) | ExecutionEngine |
+| 输入 | CandleEvent | DataEngine（更新浮动盈亏） |
+| 输入 | 交易所账户/持仓更新 | ExchangeAdapter (WebSocket) |
+| 查询 | get_balance(), get_positions() | RiskEngine |
+| 查询 | get_position(symbol) | SignalEngine |
+| 查询 | get_daily_pnl(), get_symbol_pnl() | RiskEngine |
+| 输出 | PositionEvent | SignalEngine, WebAPI |
+| 输出 | AccountEvent | WebAPI |
+
+#### 12.7.6 持仓更新逻辑
+
+```
+收到 OrderEvent(FILLED):
+
+1. 获取当前持仓
+   position = positions.get(symbol)
+
+2. 判断操作类型
+   ┌─ 开仓 (position is None or direction != order.direction)
+   │  · 创建新持仓
+   │  · entry_price = filled_price
+   │  · margin = qty × price / leverage
+   │  · 发布 PositionEvent(OPENED)
+   │
+   ├─ 加仓 (direction == order.direction)
+   │  · 更新数量: qty += filled_qty
+   │  · 更新均价: entry_price = 加权平均
+   │  · 更新保证金
+   │  · 发布 PositionEvent(INCREASED)
+   │
+   └─ 平仓/减仓
+      · 计算已实现盈亏
+      · 更新 balance（加上已实现盈亏）
+      · 更新 daily_realized_pnl
+      · 更新 symbol_daily_pnl[symbol]
+      │
+      ├─ 部分平仓 (filled_qty < position.qty)
+      │  · 减少数量和保证金
+      │  · 发布 PositionEvent(DECREASED)
+      │
+      └─ 全部平仓 (filled_qty >= position.qty)
+         · 删除持仓
+         · 发布 PositionEvent(CLOSED)
+
+3. 更新账户状态
+   · 重算 used_margin, available
+   · 发布 AccountEvent
+```
+
+**已实现盈亏计算：**
+
+```
+LONG:  pnl = (exit_price - entry_price) × qty
+SHORT: pnl = (entry_price - exit_price) × qty
+```
+
+#### 12.7.7 浮动盈亏更新
+
+```
+收到 CandleEvent:
+
+1. 获取最新价格
+   current_price = candle.close
+
+2. 遍历持仓更新
+   for position in positions.values():
+     if position.symbol == candle.symbol:
+       # 计算未实现盈亏
+       if position.direction == LONG:
+         pnl = (current_price - entry_price) × qty
+       else:
+         pnl = (entry_price - current_price) × qty
+
+       position.unrealized_pnl = pnl
+
+       # 更新清算价格（简化公式）
+       position.liquidation_price = calculate_liquidation_price()
+
+3. 更新账户
+   account.unrealized_pnl = sum(p.unrealized_pnl for p in positions)
+```
+
+#### 12.7.8 状态同步与对账
+
+**启动同步：**
+
+```
+状态 → SYNCING
+
+1. 获取交易所状态
+   · ExchangeAdapter.get_positions()
+   · ExchangeAdapter.get_account()
+
+2. 初始化本地状态
+   · 创建 Position 对象
+   · 初始化 Account
+
+3. 状态 → READY
+```
+
+**定时对账（每 60 秒）：**
+
+```
+1. 获取交易所状态
+
+2. 对比持仓
+   for each local_position, exchange_position:
+     diff = |local.qty - exchange.qty| / exchange.qty
+
+     ┌─ diff < 1% (小差异)
+     │  · 自动修正
+     │  · INFO 日志
+     │
+     ├─ 1% <= diff < 10% (中差异)
+     │  · 状态 → RECONCILING
+     │  · 自动修正
+     │  · WARNING 告警
+     │  · 状态 → READY
+     │
+     └─ diff >= 10% (大差异)
+        · 状态 → RECONCILING
+        · CRITICAL 告警
+        · 等待人工确认后修正
+
+3. 对比账户余额
+   · 同样的差异处理逻辑
+```
+
+#### 12.7.9 每日重置
+
+```
+每日 00:00 UTC:
+
+1. 重置当日盈亏
+   daily_realized_pnl = 0
+
+2. 重置品种盈亏
+   symbol_daily_pnl = {}
+
+3. 发布 AccountEvent (daily_reset)
+```
+
+#### 12.7.10 查询接口
+
+| 方法 | 返回 | 用途 |
+|------|------|------|
+| get_balance() | Decimal | RiskEngine 计算风控 |
+| get_available() | Decimal | RiskEngine 检查可用资金 |
+| get_used_margin() | Decimal | RiskEngine R5 检查 |
+| get_position(symbol) | Position? | SignalEngine 查询持仓 |
+| get_positions() | List[Position] | RiskEngine 遍历持仓 |
+| get_positions_by_direction(dir) | List[Position] | RiskEngine R6 检查 |
+| get_daily_pnl() | Decimal | RiskEngine R1 检查 |
+| get_symbol_pnl(symbol) | Decimal | RiskEngine R4 检查 |
+| get_liquidation_distance(symbol) | Decimal | RiskEngine R8 检查 |
+
+#### 12.7.11 组件关系
+
+| 组件 | 关系 |
+|------|------|
+| ExecutionEngine | 上游，接收订单成交事件 |
+| DataEngine | 上游，接收价格更新 |
+| ExchangeAdapter | 调用，获取/同步交易所状态 |
+| RiskEngine | 提供查询接口 |
+| SignalEngine | 提供持仓查询，发送 PositionEvent |
+| WebAPI | 发送 PositionEvent, AccountEvent |
+
+#### 12.7.12 配置项
+
+```yaml
+portfolio:
+  # 状态同步
+  reconcile_interval: 60     # 对账间隔秒数
+
+  # 差异阈值
+  small_diff_threshold: 0.01  # 1% 小差异
+  medium_diff_threshold: 0.10 # 10% 中差异
+
+  # 大差异处理
+  auto_fix_large_diff: false  # 大差异是否自动修正
+
+  # 保证金模式
+  margin_mode: "ISOLATED"     # ISOLATED | CROSS
+  position_mode: "ONE_WAY"    # ONE_WAY | HEDGE
+```
+
+#### 12.7.13 日志与监控
+
+**关键日志点：**
+
+| 事件 | 级别 | 内容 |
+|------|------|------|
+| 持仓变更 | INFO | symbol, action, qty, pnl |
+| 同步完成 | INFO | positions_count, balance |
+| 对账差异 | WARNING | symbol, local, exchange, diff |
+| 大差异告警 | ERROR | symbol, diff, action |
+| 每日重置 | INFO | daily_pnl, trades_count |
+
+**监控指标：**
+
+```
+state:{exchange}.portfolio = {
+  status: "READY" | "SYNCING" | "RECONCILING",
+  positions_count: 3,
+  account: {
+    balance: 10000.00,
+    available: 5000.00,
+    used_margin: 4500.00,
+    unrealized_pnl: 150.00,
+    daily_realized_pnl: -50.00
+  },
+  reconcile: {
+    last_at: 1701676800,
+    diffs_found: 0
+  }
+}
+```
+
+---
+
+## 十三、多 Node 状态汇总
+
+### 13.1 概述
+
+WebAPI 需要汇总多个 Trading Node 的状态，为前端提供统一视图。
+
+```
+Trading Node (Binance)           Trading Node (OKX)
+        │                               │
+        │ state:binance.*               │ state:okx.*
+        ▼                               ▼
+┌─────────────────────────────────────────────────────┐
+│                       Redis                          │
+│  state:binance.portfolio = {...}                     │
+│  state:binance.risk = {...}                          │
+│  state:okx.portfolio = {...}                         │
+│  state:okx.risk = {...}                              │
+└─────────────────────────────────────────────────────┘
+        │
+        │ 读取 + 汇总
+        ▼
+┌─────────────────────────────────────────────────────┐
+│                      WebAPI                          │
+│  · 读取各 Node 状态                                  │
+│  · 计算汇总指标                                      │
+│  · 发布到前端 WebSocket                              │
+└─────────────────────────────────────────────────────┘
+        │
+        ▼
+    前端 Dashboard
+```
+
+### 13.2 状态数据结构
+
+**各 Node 在 Redis 中的状态 Key：**
+
+```
+state:{exchange}.heartbeat     # 心跳时间戳
+state:{exchange}.status        # STARTING/RUNNING/DEGRADED/STOPPING/STOPPED/FAILED
+state:{exchange}.portfolio     # 持仓和账户
+state:{exchange}.risk          # 风控状态
+state:{exchange}.execution     # 订单执行状态
+state:{exchange}.data          # 数据引擎状态
+state:{exchange}.connections   # 连接状态
+```
+
+**汇总后的数据结构：**
+
+```
+AggregatedState {
+  # 系统总览
+  system: {
+    nodes_total: 3,
+    nodes_running: 2,
+    nodes_degraded: 1,
+    nodes_failed: 0,
+    last_updated: timestamp
+  },
+
+  # 总资产
+  total_balance: Decimal,        # 所有交易所余额之和
+  total_available: Decimal,      # 所有可用余额之和
+  total_unrealized_pnl: Decimal, # 所有未实现盈亏之和
+  total_daily_pnl: Decimal,      # 所有当日盈亏之和
+
+  # 总持仓
+  total_positions: int,          # 所有持仓数量
+  total_margin_used: Decimal,    # 所有已用保证金
+
+  # 按交易所明细
+  exchanges: {
+    "binance": NodeState,
+    "okx": NodeState,
+    ...
+  }
+}
+```
+
+**单 Node 状态结构（NodeState）：**
+
+```
+NodeState {
+  exchange: str,
+  status: str,                   # RUNNING/DEGRADED/FAILED
+  last_heartbeat: int,
+
+  # 账户
+  balance: Decimal,
+  available: Decimal,
+  unrealized_pnl: Decimal,
+  daily_pnl: Decimal,
+
+  # 持仓
+  positions: List[Position],
+  positions_count: int,
+
+  # 风控
+  risk_status: str,              # READY/HALTED
+  halted_since: int?,
+
+  # 连接
+  market_ws: str,                # connected/disconnected
+  private_ws: str,
+  rest_api: str,
+
+  # 统计
+  daily_orders: int,
+  daily_fills: int
+}
+```
+
+### 13.3 WebAPI 汇总逻辑
+
+#### 13.3.1 定时汇总
+
+```
+每 5 秒执行:
+
+1. 获取所有 Node 状态
+   nodes = []
+   for exchange in config.exchanges:
+     state = redis.hgetall(f"state:{exchange}.*")
+     nodes.append(parse_node_state(exchange, state))
+
+2. 计算汇总指标
+   aggregated = AggregatedState()
+
+   for node in nodes:
+     # 系统状态统计
+     if node.status == "RUNNING":
+       aggregated.system.nodes_running += 1
+     elif node.status == "DEGRADED":
+       aggregated.system.nodes_degraded += 1
+     elif node.status == "FAILED":
+       aggregated.system.nodes_failed += 1
+
+     # 资产汇总
+     aggregated.total_balance += node.balance
+     aggregated.total_available += node.available
+     aggregated.total_unrealized_pnl += node.unrealized_pnl
+     aggregated.total_daily_pnl += node.daily_pnl
+     aggregated.total_margin_used += node.margin_used
+     aggregated.total_positions += node.positions_count
+
+   aggregated.exchanges = {n.exchange: n for n in nodes}
+
+3. 缓存结果
+   redis.set("webapi:aggregated", aggregated, ex=30)
+
+4. 推送前端
+   websocket.broadcast("state_update", aggregated)
+```
+
+#### 13.3.2 健康检查
+
+```
+每 15 秒执行:
+
+1. 检查心跳
+   for exchange in config.exchanges:
+     heartbeat = redis.get(f"state:{exchange}.heartbeat")
+     age = now - heartbeat
+
+     if age > 30s:
+       # 心跳超时，发送 PING
+       redis.publish(f"cmd:{exchange}", {"type": "PING"})
+
+     if age > 60s:
+       # 判定 DEAD
+       update_node_status(exchange, "FAILED")
+       send_alert("CRITICAL", f"{exchange} node dead")
+
+2. 检查连接状态
+   for node in nodes:
+     if node.market_ws == "disconnected" and age > 5m:
+       send_alert("WARNING", f"{exchange} market ws down > 5m")
+```
+
+### 13.4 前端 API 设计
+
+#### 13.4.1 REST 端点
+
+| 端点 | 方法 | 说明 |
+|------|------|------|
+| /api/dashboard | GET | 获取汇总状态 |
+| /api/nodes | GET | 获取所有 Node 列表 |
+| /api/nodes/{exchange} | GET | 获取单个 Node 详情 |
+| /api/positions | GET | 获取所有持仓（可按交易所过滤） |
+| /api/account | GET | 获取汇总账户信息 |
+
+#### 13.4.2 WebSocket 推送
+
+```
+连接: ws://host/ws/dashboard
+
+推送消息类型:
+
+1. state_update (每 5 秒)
+   {
+     type: "state_update",
+     data: AggregatedState
+   }
+
+2. position_update (实时)
+   {
+     type: "position_update",
+     exchange: "binance",
+     data: PositionEvent
+   }
+
+3. order_update (实时)
+   {
+     type: "order_update",
+     exchange: "binance",
+     data: OrderEvent
+   }
+
+4. alert (实时)
+   {
+     type: "alert",
+     level: "WARNING" | "ERROR" | "CRITICAL",
+     message: str,
+     exchange: str?,
+     timestamp: int
+   }
+```
+
+### 13.5 告警汇总
+
+**告警级别定义：**
+
+| 级别 | 说明 | 通知方式 |
+|------|------|----------|
+| INFO | 状态变更、恢复通知 | 前端展示 |
+| WARNING | 连接断开、进入 DEGRADED | 前端 + Webhook |
+| ERROR | 订单失败、对账差异 | 前端 + Webhook |
+| CRITICAL | Node 失联、HALTED 触发 | 前端 + Webhook + 声音提醒 |
+
+**告警汇总规则：**
+
+```
+1. 相同告警去重
+   · 同一 exchange + 同一类型 → 5 分钟内不重复
+
+2. 告警升级
+   · 同一问题持续 → 每 5 分钟重发（含持续时长）
+
+3. 恢复通知
+   · 问题解决 → 立即发送恢复通知
+```
+
+### 13.6 Dashboard 展示
+
+**顶部汇总栏：**
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  总资产: $25,000.00  │  可用: $12,500.00  │  今日盈亏: +$350.00 │
+├─────────────────────────────────────────────────────────────┤
+│  节点: 3/3 正常  │  持仓: 5 个  │  未实现盈亏: +$180.00      │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**Node 状态卡片：**
+
+```
+┌─────────────────────────────────────┐
+│  Binance                    🟢 RUNNING │
+├─────────────────────────────────────┤
+│  余额: $10,000.00                      │
+│  持仓: 2 个                           │
+│  今日盈亏: +$150.00                    │
+├─────────────────────────────────────┤
+│  行情 WS: 🟢  私有 WS: 🟢  REST: 🟢   │
+└─────────────────────────────────────┘
+```
+
+**状态颜色：**
+
+| 状态 | 颜色 |
+|------|------|
+| RUNNING | 🟢 绿色 |
+| DEGRADED | 🟡 黄色 |
+| FAILED | 🔴 红色 |
+| STARTING/STOPPING | 🔵 蓝色 |
+
+---
+
+## 十四、待设计内容
+
+所有核心引擎设计已完成。以下内容可在编码阶段细化：
+
+- 详细 API 接口定义（OpenAPI 规范）
+- 前端组件设计
+- 部署配置（Docker Compose / K8s）
+- 监控告警集成（Prometheus + Grafana）
+
+---
+
+*文档版本: v7.9*
+*更新日期: 2025-12-04*
+*状态: 架构设计完成，含所有核心引擎设计*

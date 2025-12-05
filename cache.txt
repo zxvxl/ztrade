@@ -1,0 +1,497 @@
+
+⏺ 明白，我直接基于之前达成的设计共识，补充 Cache 层和 ProtectionEngine 的详细规范。
+
+  ---
+  Cache 层详细设计
+
+  1. Cache 数据结构
+
+  class Cache:
+      """进程内共享状态缓存 - 单写多读"""
+
+      # === 账户数据 (Writer: Portfolio) ===
+      account: Account = {
+          "balance": Decimal,           # 总余额
+          "available": Decimal,         # 可用余额
+          "used_margin": Decimal,       # 已用保证金
+          "unrealized_pnl": Decimal,    # 未实现盈亏
+          "daily_realized_pnl": Decimal # 当日已实现盈亏
+      }
+
+      # === 持仓数据 (Writer: Portfolio) ===
+      positions: Dict[str, Position] = {
+          "BTCUSDT": {
+              "symbol": str,
+              "direction": "LONG" | "SHORT",
+              "quantity": Decimal,
+              "entry_price": Decimal,
+              "unrealized_pnl": Decimal,
+              "margin": Decimal,
+              "liquidation_price": Decimal,
+              "stop_loss": Decimal | None,
+              "take_profit": Decimal | None
+          }
+      }
+
+      # === 品种当日盈亏 (Writer: Portfolio) ===
+      symbol_daily_pnl: Dict[str, Decimal] = {
+          "BTCUSDT": Decimal("-50.00")
+      }
+
+      # === K线数据 (Writer: DataEngine) ===
+      candles: Dict[str, Dict[str, List[Candle]]] = {
+          "BTCUSDT": {
+              "1m": [Candle, Candle, ...],  # 最近 500 根
+              "5m": [Candle, Candle, ...]
+          }
+      }
+
+      # === 活动订单 (Writer: ExecutionEngine) ===
+      orders: Dict[str, Order] = {
+          "order_id_1": {
+              "order_id": str,
+              "client_order_id": str,
+              "symbol": str,
+              "side": "BUY" | "SELL",
+              "type": "MARKET" | "LIMIT" | "STOP_MARKET",
+              "quantity": Decimal,
+              "price": Decimal | None,
+              "status": "PENDING" | "SUBMITTED" | "PARTIAL" | "FILLED" | "CANCELLED" | "REJECTED",
+              "filled_qty": Decimal,
+              "avg_price": Decimal,
+              "purpose": "ENTRY" | "EXIT" | "STOP_LOSS" | "TAKE_PROFIT",
+              "created_at": timestamp,
+              "updated_at": timestamp
+          }
+      }
+
+  2. 读写权限矩阵
+
+  | 数据               | Writer          | Readers                                    |
+  |------------------|-----------------|--------------------------------------------|
+  | account          | Portfolio       | RiskEngine                                 |
+  | positions        | Portfolio       | SignalEngine, RiskEngine, ProtectionEngine |
+  | symbol_daily_pnl | Portfolio       | RiskEngine                                 |
+  | candles          | DataEngine      | SignalEngine                               |
+  | orders           | ExecutionEngine | ProtectionEngine                           |
+
+  3. 写入规则
+
+  规则 C1: 单写者
+    每个数据字段只有一个组件可以写入
+
+  规则 C2: 写后发布
+    写入 Cache 后，必须发布对应事件通知订阅者
+    - Portfolio 写入 positions → 发布 PositionEvent
+    - Portfolio 写入 account → 发布 AccountEvent
+    - DataEngine 写入 candles → 发布 CandleEvent
+    - ExecutionEngine 写入 orders → 发布 OrderEvent
+
+  规则 C3: 原子更新
+    单个数据项的更新是原子的（Python GIL 保证）
+
+  规则 C4: 最新快照
+    Cache 只保存最新状态，不保存历史
+    历史数据由 Redis 和数据库负责
+
+  4. 读取规则
+
+  规则 C5: 随时读取
+    任何组件可以随时读取 Cache，无需等待事件
+
+  规则 C6: 容忍空值
+    读取时必须处理数据不存在的情况
+    例：positions.get("BTCUSDT") 可能返回 None
+
+  规则 C7: 不缓存读取结果
+    每次决策时重新读取 Cache，确保使用最新数据
+
+  5. 初始化流程
+
+  启动顺序:
+  1. 创建空 Cache 实例
+  2. Portfolio 启动 → 从交易所同步 → 写入 Cache.account, Cache.positions
+  3. DataEngine 启动 → 预热 K 线 → 写入 Cache.candles
+  4. ExecutionEngine 启动 → 恢复活动订单 → 写入 Cache.orders
+  5. 其他组件启动 → 可以读取 Cache
+
+  ---
+  ProtectionEngine 详细设计
+
+  1. 系统位置
+
+                      ┌─────────────────┐
+                      │   MessageBus    │
+                      └────────┬────────┘
+                               │
+           ┌───────────────────┼───────────────────┐
+           │                   │                   │
+           ▼                   ▼                   ▼
+  ┌─────────────┐    ┌─────────────────┐    ┌─────────────┐
+  │  Portfolio  │    │ProtectionEngine│    │  DataEngine │
+  │  (上游)     │    │   (本组件)      │    │  (价格源)   │
+  └─────────────┘    └────────┬────────┘    └─────────────┘
+                              │
+                              ▼ OrderEvent(止损/止盈)
+                     ┌─────────────────┐
+                     │ExecutionEngine  │
+                     └─────────────────┘
+
+  2. 职责定义
+
+  做什么:
+  ✓ 监听 PositionEvent（新仓位、仓位变更）
+  ✓ 为新仓位设置止损止盈订单
+  ✓ 监听止损订单状态，处理失败情况
+  ✓ 移动止盈（如果策略需要）
+
+  不做什么:
+  ✗ 不执行订单（由 ExecutionEngine 执行）
+  ✗ 不计算仓位大小（由 RiskEngine 计算）
+  ✗ 不管理入场订单
+
+  3. 状态定义
+
+  class ProtectionState(Enum):
+      IDLE = "IDLE"           # 空闲，无需保护
+      MONITORING = "MONITORING"  # 监控中，有活跃保护单
+      RECOVERING = "RECOVERING"  # 恢复中，重试失败的保护单
+
+  4. 输入/输出
+
+  输入（订阅事件）：
+  | 事件                          | 来源              | 处理       |
+  |-----------------------------|-----------------|----------|
+  | PositionEvent(OPENED)       | Portfolio       | 创建止损止盈订单 |
+  | PositionEvent(INCREASED)    | Portfolio       | 调整止损止盈   |
+  | PositionEvent(REDUCED)      | Portfolio       | 调整止损止盈数量 |
+  | PositionEvent(CLOSED)       | Portfolio       | 取消止损止盈订单 |
+  | OrderEvent(REJECTED/FAILED) | ExecutionEngine | 重试止损订单   |
+  | OrderEvent(FILLED)          | ExecutionEngine | 更新保护状态   |
+
+  输出（发布事件）：
+  | 事件             | 接收方             | 时机       |
+  |----------------|-----------------|----------|
+  | OrderEvent(止损) | ExecutionEngine | 需要下止损单时  |
+  | OrderEvent(止盈) | ExecutionEngine | 需要下止盈单时  |
+  | AlertEvent     | WebAPI          | 止损失败需告警时 |
+
+  5. 保护规则（7 条）
+
+  规则 P1: 仓位即保护
+    收到 PositionEvent(OPENED) 后，立即发布止损订单
+    止损价 = SignalEvent 中的 stop_loss（透传）
+
+  规则 P2: 交易所止损优先
+    优先使用交易所止损单（STOP_MARKET）
+    交易所止损比本地监控更可靠
+
+  规则 P3: 本地监控兜底
+    启动本地价格监控作为备份
+    每秒检查价格是否触及止损线
+
+  规则 P4: 止损失败必重试
+    止损订单失败（REJECTED/FAILED）后：
+    - 立即重试，最多 3 次
+    - 3 次失败后，切换本地监控 + 市价平仓
+
+  规则 P5: 持续重试超时升级
+    止损持续失败 > 2 分钟：
+    - 发布 CRITICAL 告警
+    - 继续本地监控，不放弃
+
+  规则 P6: 仓位变更同步
+    仓位数量变更时，调整止损订单数量
+    - 加仓：修改止损数量
+    - 减仓：修改止损数量
+    - 平仓：取消止损订单
+
+  规则 P7: 止盈可选
+    止盈订单失败不升级告警（止盈不是保护性的）
+    失败后放弃，记录日志
+
+  6. 止损订单生命周期
+
+  PositionEvent(OPENED)
+          │
+          ▼
+    ┌─────────────────┐
+    │ 发布 OrderEvent │ purpose=STOP_LOSS
+    │ (止损订单请求)  │
+    └────────┬────────┘
+             │
+             ▼
+    ┌─────────────────┐
+    │ExecutionEngine  │
+    │ 提交到交易所    │
+    └────────┬────────┘
+             │
+       ┌─────┴─────┐
+       ▼           ▼
+    SUBMITTED    REJECTED
+       │           │
+       │           ▼
+       │    ┌─────────────┐
+       │    │ 重试 ≤3次   │
+       │    └──────┬──────┘
+       │           │
+       │     ┌─────┴─────┐
+       │     ▼           ▼
+       │   成功        3次失败
+       │     │           │
+       │     │           ▼
+       │     │    ┌─────────────────┐
+       │     │    │ 切换本地监控    │
+       │     │    │ 价格触及→市价单 │
+       │     │    └────────┬────────┘
+       │     │             │
+       ▼     ▼             ▼
+    ┌─────────────────────────────┐
+    │        监控中               │
+    │ 等待 FILLED 或 仓位关闭    │
+    └─────────────────────────────┘
+
+  7. 配置项
+
+  protection:
+    # 止损订单
+    stop_loss_type: "STOP_MARKET"     # STOP_MARKET | STOP_LIMIT
+    stop_loss_retry_max: 3            # 最大重试次数
+    stop_loss_retry_interval: 1000    # 重试间隔 ms
+
+    # 本地监控
+    local_monitor_interval: 1000      # 本地检查间隔 ms
+    price_source: "mark_price"        # mark_price | last_price
+
+    # 告警升级
+    critical_timeout: 120             # 秒，持续失败多久升级 CRITICAL
+
+    # 止盈
+    take_profit_enabled: true
+    take_profit_type: "TAKE_PROFIT_MARKET"
+
+  8. 组件关系
+
+  | 组件              | 关系                       |
+  |-----------------|--------------------------|
+  | Portfolio       | 订阅 PositionEvent         |
+  | ExecutionEngine | 发布 OrderEvent(止损)，订阅执行结果 |
+  | Cache           | 读取 positions, orders     |
+  | DataEngine      | 订阅价格（本地监控用）              |
+  | MessageBus      | 事件发布/订阅                  |
+
+  ---
+  组件调整摘要
+
+  基于 Cache + ProtectionEngine 方案，现有组件需要以下调整：
+
+  | 组件                  | 删除                          | 新增                                          |
+  |---------------------|-----------------------------|---------------------------------------------|
+  | SignalEngine        | 调用 Portfolio.get_position() | 读取 Cache.positions                          |
+  | RiskEngine          | 调用 Portfolio.get_*()        | 读取 Cache.account/positions/symbol_daily_pnl |
+  | ExecutionEngine     | 止损止盈管理                      | 仅执行订单，写入 Cache.orders                       |
+  | Portfolio           | 查询接口 (12.7.10)              | 写入 Cache.account/positions                  |
+  | DataEngine          | 无                           | 写入 Cache.candles                            |
+  | 新增 ProtectionEngine | -                           | 止损止盈管理                                      |
+
+  ---
+  这是 Cache 和 ProtectionEngine 的详细规范。需要我继续补充哪些细节？
+
+> 确认，你角色还有没有要补充的，100分打多少
+
+⏺ 好的，我来评估这个设计的完整度。
+
+  ---
+  设计评分：82/100
+
+  扣分项
+
+  | 扣分  | 问题                          | 说明                                        |
+  |-----|-----------------------------|-------------------------------------------|
+  | -5  | Cache 并发安全细节不足              | Python GIL 只保证单操作原子，复合读取可能不一致             |
+  | -4  | ProtectionEngine 与信号止损的关系不清 | SignalEvent 带止损价，还是 ProtectionEngine 自己算？ |
+  | -3  | Cache 初始化失败处理缺失             | Portfolio 同步失败，Cache 空，其他组件怎么办？           |
+  | -3  | 移动止损/追踪止损规则未定义              | 规则 P7 提到"移动止盈"但无具体逻辑                      |
+  | -2  | 本地监控价格来源不明                  | DataEngine 的 CandleEvent？还是单独的 TickEvent？ |
+  | -1  | Cache 与 Redis 状态同步时机不明      | Cache 更新后何时同步到 Redis？                     |
+
+  ---
+  需要补充的细节
+
+  1. Cache 并发安全（读取一致性）
+
+  # 问题：RiskEngine 需要同时读取多个字段
+  balance = cache.account["balance"]
+  # --- 此时 Portfolio 可能更新了 positions ---
+  positions = cache.positions  # 数据不一致！
+
+  # 解决方案 A：快照读取
+  class Cache:
+      def get_snapshot(self) -> CacheSnapshot:
+          """返回当前时刻的完整快照（浅拷贝）"""
+          return CacheSnapshot(
+              account=self.account.copy(),
+              positions=self.positions.copy(),
+              symbol_daily_pnl=self.symbol_daily_pnl.copy()
+          )
+
+  # RiskEngine 使用：
+  snapshot = cache.get_snapshot()
+  # 基于 snapshot 做所有检查，保证一致性
+
+  2. 止损价来源明确
+
+  止损价传递链：
+  Strategy.on_candle()
+      → 返回 SignalEvent(stop_loss=Decimal)
+      → RiskEngine 透传
+      → OrderEvent(APPROVED, stop_loss=Decimal)
+      → ExecutionEngine 入场成功
+      → Portfolio 发布 PositionEvent(stop_loss=Decimal)
+      → ProtectionEngine 读取 stop_loss，创建止损订单
+
+  规则补充：
+  P1-补充: 止损价来自 SignalEvent
+    - 策略必须在 SignalEvent 中提供 stop_loss
+    - 如果 stop_loss 为空，ProtectionEngine 不创建止损订单
+    - RiskEngine 可以拒绝无止损的信号（可配置）
+
+  3. Cache 初始化失败处理
+
+  规则 C8: 依赖组件等待
+    组件启动时检查 Cache 依赖数据是否就绪：
+    - SignalEngine 等待 Cache.candles 非空
+    - RiskEngine 等待 Cache.account 非空
+    - ProtectionEngine 等待 Cache.positions 初始化完成
+
+    等待超时（30s）→ 组件进入 FAILED 状态
+
+  规则 C9: 写入方失败通知
+    Portfolio 同步失败 → 发布 CacheEvent(INIT_FAILED, "account")
+    其他组件收到后进入 DEGRADED/FAILED
+
+  4. 本地监控价格来源
+
+  ProtectionEngine 本地监控使用:
+    价格来源: Cache.candles[symbol]["1m"][-1].close
+    检查频率: 每秒
+
+    备选方案（更实时）:
+    - 订阅 MarketDataAdapter 的 TickEvent（如果有）
+    - 当前设计只有 CandleEvent，用最新 K 线收盘价
+
+  规则 P3-补充: 本地监控价格
+    使用 Cache.candles 最新 K 线的 close 价格
+    如果 candles 为空，使用 Cache.positions[symbol].entry_price 作为参考
+
+  5. Cache 与 Redis 同步
+
+  规则 C10: Redis 同步由写入方负责
+    Portfolio 更新 Cache.positions 后：
+    1. 写入 Cache（内存）
+    2. 发布 PositionEvent（通知其他组件）
+    3. 异步写入 Redis（state:{exchange}.portfolio）
+
+    同步失败处理：
+    - 记录日志，不阻塞主流程
+    - 下次成功时会覆盖
+
+  6. 移动止损规则（暂不实现）
+
+  规则 P8: 移动止损（v1 不实现）
+    复杂度高，v1 版本暂不支持
+    后续版本可通过 Strategy 返回 adjust_stop_loss 信号实现
+
+    预留接口：
+    - PositionEvent 可带 new_stop_loss 字段
+    - ProtectionEngine 收到后修改止损订单
+
+  ---
+  修订后评分：92/100
+
+  补充以上内容后，剩余扣分：
+
+  | 扣分  | 问题            | 说明                  |
+  |-----|---------------|---------------------|
+  | -4  | 移动止损未实现       | v1 暂不支持，已预留接口       |
+  | -2  | TickEvent 未定义 | 当前用 K 线 close，实时性略差 |
+  | -2  | 多策略共享持仓的止损冲突  | 两个策略对同一持仓设置不同止损怎么办？ |
+
+  最后一个问题需要确认：是否允许多策略操作同一品种？ 如果是，需要补充冲突解决规则。
+
+> 你有什么建议？
+
+⏺ 针对剩余的 3 个问题，我的建议：
+
+  ---
+  1. 移动止损（-4 分）
+
+  建议：v1 不实现，预留接口
+
+  理由：
+  - 移动止损逻辑复杂（何时移动、移动多少、是否锁定利润）
+  - 属于策略层决策，不应硬编码在 ProtectionEngine
+  - v1 先保证基础止损可靠
+
+  预留方式：
+  Strategy 可返回 AdjustStopEvent(symbol, new_stop_loss)
+  → ProtectionEngine 订阅并修改止损订单
+
+  ---
+  2. TickEvent 实时性（-2 分）
+
+  建议：用 K 线 close，不新增 TickEvent
+
+  理由：
+  - 本地监控是"兜底"，交易所止损单才是主力
+  - 1 秒级延迟可接受（K 线每秒更新）
+  - 新增 TickEvent 增加复杂度，收益不大
+
+  如果未来需要更高实时性，再扩展 MarketDataAdapter。
+
+  ---
+  3. 多策略止损冲突（-2 分）
+
+  建议：v1 禁止多策略操作同一品种
+
+  理由：
+  - 冲突场景复杂（策略 A 设 2%止损，策略 B 设 5%，用哪个？）
+  - 需要引入"持仓归属"概念，架构变复杂
+  - 实际使用中，可通过配置隔离品种
+
+  实现方式：
+
+  规则 R9: 品种独占（新增风控规则）
+    每个品种只能被一个策略操作
+
+    检查时机: RiskEngine 收到 SignalEvent
+    检查逻辑:
+      - 读取 Cache.positions[symbol]
+      - 如果存在持仓且 strategy_id 不同 → REJECT
+
+    配置:
+      risk:
+        single_strategy_per_symbol: true  # 默认开启
+
+  Position 结构补充：
+  Position = {
+      ...
+      "strategy_id": str,  # 新增：持仓归属的策略
+  }
+
+  ---
+  总结
+
+  | 问题        | 建议     | 行动                    |
+  |-----------|--------|-----------------------|
+  | 移动止损      | v1 不实现 | 预留 AdjustStopEvent 接口 |
+  | TickEvent | 不新增    | 用 K 线 close 兜底        |
+  | 多策略冲突     | v1 禁止  | 新增 R9 品种独占规则          |
+
+  这样 v1 保持简单可靠，后续根据实际需求再扩展。
+
+  是否同意这个方案？如果同意，我将所有内容整理到 v7 文档中。
+
+> 确认
+
+⏺ 好，我现在将 Cache 层、ProtectionEngine、以及相关调整整理到 v7 文档中。
