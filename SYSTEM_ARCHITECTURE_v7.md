@@ -2529,6 +2529,70 @@ state:{exchange}.portfolio = {
 
 ---
 
+### 12.8 Cache 层
+
+Cache 层为各引擎提供低延迟数据访问，采用两级缓存架构：
+
+```
+┌──────────────────────────────┐
+│         Cache Layer            │
+│  ┌─────────┐                   │
+│  │L1 Local│ < 0.1ms 热点数据    │
+│  └────┬────┘                   │
+│       │                        │
+│       ▼                        │
+│  ┌─────────┐                   │
+│  │L2 Redis│ < 5ms 跨进程共享   │
+│  └─────────┘                   │
+└──────────────────────────────┘
+```
+
+**核心设计**：
+
+| 机制 | 说明 |
+|------|------|
+| 数据新鲜度校验 | 行情数据携带 timestamp，过期数据拒绝关键决策 |
+| 状态数据生命周期 | 持仓关闭后 24h 过期，订单终态后 7d 过期 |
+| 故障降级 | Redis 不可用时禁止新开仓，允许平仓 |
+| 一致性 | 写入先 Redis 后本地，读取本地优先 |
+
+> 详细设计见 [ADR-014: Cache 层架构设计](docs/adr/014-cache-layer-design.md)
+
+---
+
+### 12.9 ProtectionEngine
+
+ProtectionEngine 负责持仓保护（止损、止盈、移动止损）的全生命周期管理。
+
+```
+                    PositionEvent
+                         ↓
+ExecutionEngine → ProtectionEngine → StopOrderEvent → ExecutionEngine
+                         ↓
+                   CandleEvent (价格监控)
+                         ↓
+                   本地止损触发 (兜底)
+```
+
+**核心原则**：仓位即保护，无保护不持仓
+
+**保护机制**：
+
+| 机制 | 说明 |
+|------|------|
+| 交易所止损（主） | STOP_MARKET 订单，断网/宕机时仍有效 |
+| 本地监控（备） | 监控 last_price，交易所未触发则发 MARKET 单 |
+| 止损失败重试 | 3 次重试，失败后升级处理 |
+| ATR 移动止损 | 盈利达 1.0 ATR 时激活，动态跟踪 |
+| Bracket Order | 原子入场，消除止损时延 |
+
+> 详细设计见：
+> - [ADR-015: ProtectionEngine 设计](docs/adr/015-protection-engine.md)
+> - [ADR-016: 移动止损策略](docs/adr/016-trailing-stop-strategy.md)
+> - [ADR-017: 原子入场策略](docs/adr/017-bracket-order-atomic.md)
+
+---
+
 ## 十三、多 Node 状态汇总
 
 ### 13.1 概述
@@ -2828,6 +2892,6 @@ NodeState {
 
 ---
 
-*文档版本: v7.9*
-*更新日期: 2025-12-04*
-*状态: 架构设计完成，含所有核心引擎设计*
+*文档版本: v7.10*
+*更新日期: 2025-12-05*
+*状态: 架构设计完成，含所有核心引擎设计 + Cache 层 + ProtectionEngine*

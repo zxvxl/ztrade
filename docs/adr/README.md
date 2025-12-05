@@ -66,6 +66,15 @@ ADR（Architecture Decision Record）记录架构设计过程中的重要决策�
 |------|------|------|------|
 | [ADR-013](013-error-handling.md) | 异常处理机制 | 已采纳 | 2025-12-04 |
 
+### 缓存与保护
+
+| 编号 | 决策 | 状态 | 日期 |
+|------|------|------|------|
+| [ADR-014](014-cache-layer-design.md) | Cache 层架构设计 | 已采纳 | 2025-12-05 |
+| [ADR-015](015-protection-engine.md) | ProtectionEngine 持仓保护引擎 | 已采纳 | 2025-12-05 |
+| [ADR-016](016-trailing-stop-strategy.md) | 移动止损策略（ATR 动态） | 已采纳 | 2025-12-05 |
+| [ADR-017](017-bracket-order-atomic.md) | 原子入场策略（Bracket Order） | 已采纳 | 2025-12-05 |
+
 ## 使用方式
 
 ### 创建新 ADR
