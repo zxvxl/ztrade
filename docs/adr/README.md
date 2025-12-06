@@ -47,6 +47,7 @@ ADR（Architecture Decision Record）记录架构设计过程中的重要决策�
 | [ADR-007](007-backtest-live-shared-engine.md) | 回测与实盘共用核心引擎 | 已采纳 | 2025-12-03 |
 | [ADR-008](008-running-modes.md) | 三种运行模式定义 | 已采纳 | 2025-12-03 |
 | [ADR-009](009-clock-abstraction.md) | 时钟抽象规则 | 已采纳 | 2025-12-03 |
+| [ADR-018](018-event-sourcing-backtest-consistency.md) | 事件溯源与回测一致性 | 已采纳 | 2025-12-05 |
 
 ### 配置管理
 
