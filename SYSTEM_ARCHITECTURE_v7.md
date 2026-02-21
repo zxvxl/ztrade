@@ -1463,6 +1463,7 @@ INIT → LOADING → WARMING → READY ←→ PAUSED
 | 输入 | CandleEvent (is_closed=true) | DataEngine |
 | 输入 | PositionEvent | Portfolio（只读，判断开/平仓） |
 | 输入 | OrderEvent (FILLED/REJECTED) | ExecutionEngine（策略回调） |
+| 输入 | RiskDecisionEvent (REJECTED/REDUCED) | RiskEngine（风控决策回调） |
 | 输入 | 历史 K 线 | DataEngine.get_candles() |
 | 输出 | SignalEvent (source=INTERNAL) | RiskEngine |
 | 输出 | 周期注册请求 | DataEngine（启动时） |
@@ -1513,6 +1514,7 @@ INIT → LOADING → WARMING → READY ←→ PAUSED
    · PositionEvent → strategy.on_position_update(position)
    · OrderEvent(FILLED) → strategy.on_order_filled(order)
    · OrderEvent(REJECTED) → strategy.on_order_rejected(order)
+   · RiskDecisionEvent(REJECTED/REDUCED) → strategy.on_risk_decision(event)
 
 4. 停止
    · 调用 strategy.on_stop()
@@ -1537,6 +1539,7 @@ INIT → LOADING → WARMING → READY ←→ PAUSED
 · on_position_update(pos)      持仓变化通知
 · on_order_filled(order)       订单成交通知
 · on_order_rejected(order)     订单被拒通知
+· on_risk_decision(event)      风控决策通知（可选，仅 REJECTED/REDUCED 触发）
 
 查询方法（由 SignalEngine 注入）:
 · get_position(symbol)         查询当前持仓
@@ -1837,7 +1840,7 @@ qty = risk_amount / price_risk
 
 | 组件 | 关系 |
 |------|------|
-| SignalEngine | 上游，接收内部信号，发送 REJECTED 回调 |
+| SignalEngine | 上游，接收内部信号；下发 RiskDecisionEvent(REJECTED/REDUCED) 回调 |
 | WebhookIn | 上游，接收外部信号 |
 | Portfolio | 查询，获取余额、持仓、保证金、当日盈亏 |
 | ExecutionEngine | 下游，发送 APPROVED 订单 |
