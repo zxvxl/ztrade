@@ -126,11 +126,18 @@ class MetricsCalculator:
         # Calmar
         max_dd = float(result.max_drawdown_pct) / 100
         if max_dd > 0 and result.initial_equity > 0:
-            # Annualize total return
             bars = len(equities)
             years = bars / (self._bpd * self._tpy)
-            annual_ret = (float(result.final_equity / result.initial_equity) ** (1 / max(years, 1e-9))) - 1
-            result.calmar_ratio = annual_ret / max_dd
+            # Need at least ~1 day of data to meaningfully annualize
+            if years >= 1 / self._tpy:
+                try:
+                    ratio = float(result.final_equity / result.initial_equity)
+                    annual_ret = ratio ** (1 / years) - 1
+                    result.calmar_ratio = annual_ret / max_dd
+                except (OverflowError, ZeroDivisionError):
+                    result.calmar_ratio = None
+            else:
+                result.calmar_ratio = None
         else:
             result.calmar_ratio = None
 
