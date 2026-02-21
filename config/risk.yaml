@@ -1,0 +1,39 @@
+# Z-Trade Risk Control Configuration
+# Reference: SYSTEM_ARCHITECTURE_v7.md, risk-control-system-design.md
+
+risk:
+  # Global risk limits
+  max_position_size_usdt: 10000
+  max_open_orders: 10
+  max_daily_loss_usdt: 500
+  max_drawdown_pct: 5.0
+
+  # Per-symbol limits
+  per_symbol:
+    default:
+      max_position_size_usdt: 5000
+      max_order_size_usdt: 2000
+
+  # Circuit breaker
+  circuit_breaker:
+    consecutive_losses: 5
+    cooldown_seconds: 3600
+
+  # Retry policy (ref: §11.3)
+  retry:
+    rest_api:
+      base_delay: 1.0
+      max_delay: 10.0
+      max_retries: 3
+    order_submit:
+      base_delay: 1.0
+      max_delay: 5.0
+      max_retries: 3
+
+  # Degraded mode thresholds (ref: §11.4)
+  degraded:
+    market_ws_disconnect_minutes: 5
+    private_ws_disconnect_minutes: 2
+    candle_gap_minutes: 5
+    rest_consecutive_failures: 3
+    timeout_to_failed_minutes: 30

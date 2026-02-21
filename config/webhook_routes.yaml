@@ -1,0 +1,30 @@
+# Z-Trade Webhook Routes Configuration
+# Maps incoming webhook paths to internal command topics.
+
+routes:
+  # TradingView alerts
+  - path: /webhook/tradingview
+    method: POST
+    auth: token
+    topic: cmd:signal
+    description: TradingView alert webhook
+
+  # Manual signal injection
+  - path: /webhook/signal
+    method: POST
+    auth: token
+    topic: cmd:signal
+    description: Manual signal webhook
+
+  # System control
+  - path: /webhook/control
+    method: POST
+    auth: token
+    topic: cmd:control
+    description: System control webhook (start/stop/pause)
+
+# Authentication
+auth:
+  token:
+    header: X-Webhook-Token
+    # Token value is read from WEBHOOK_TOKEN env var
