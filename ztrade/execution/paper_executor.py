@@ -1,0 +1,168 @@
+"""PaperExecutor — simulated order executor for Paper mode.
+
+Reference: SYSTEM_ARCHITECTURE_v7.md §8 (Paper Mode)
+           ADR-008 (Running Modes)
+
+In Paper mode, orders go through the same lifecycle as Live:
+  OrderInitialized → OrderSubmitted → OrderAccepted → OrderFilled
+
+Fills are simulated at the close price of the next closed candle.
+Stop/Market orders fill immediately at the current best price.
+
+The PaperExecutor publishes synthetic OrderAccepted and OrderFilled
+events onto the MessageBus — ExecutionEngine handles them normally.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from decimal import Decimal
+from typing import Optional
+
+from ztrade.core.entities.order import Order, OrderStatus
+from ztrade.core.events.order import OrderAccepted, OrderFilled, OrderSubmitted
+from ztrade.core.interfaces import IClock, IExecutor, IMessageBus
+from ztrade.infra.cache import Cache
+
+logger = logging.getLogger(__name__)
+
+# Fill latency simulation (one candle bar)
+_FILL_SLIPPAGE_PCT = Decimal("0.0005")  # 0.05% taker slippage
+
+
+class PaperExecutor(IExecutor):
+    """Simulates order execution for Paper and Backtest modes.
+
+    submit_order() → immediately emits OrderSubmitted + OrderAccepted.
+    Fills are deferred until on_candle() is called with a closed bar.
+
+    Args:
+        clock:   IClock instance.
+        bus:     IMessageBus instance.
+        cache:   Cache instance (for reading last prices).
+        slippage_pct: Simulated taker slippage (default 0.05%).
+    """
+
+    def __init__(
+        self,
+        clock: IClock,
+        bus: IMessageBus,
+        cache: Cache,
+        slippage_pct: Decimal = _FILL_SLIPPAGE_PCT,
+    ) -> None:
+        self._clock = clock
+        self._bus = bus
+        self._cache = cache
+        self._slippage = slippage_pct
+        # Pending orders waiting for next candle to fill
+        self._pending: dict[str, Order] = {}  # client_order_id -> order
+
+    # ---- IExecutor interface -----------------------------------------------
+
+    def submit_order(self, order: Order) -> None:
+        """Simulate order submission — immediately accepted."""
+        ts = self._clock.timestamp_ms()
+
+        # Emit OrderSubmitted
+        submitted = OrderSubmitted(
+            event_id=str(uuid.uuid4()),
+            client_order_id=order.client_order_id,
+            instrument_id=order.instrument_id,
+            strategy_id=order.strategy_id,
+            ts_event=ts,
+            ts_init=ts,
+        )
+        self._bus.publish(f"events.order.{order.strategy_id}", submitted)
+
+        # Emit OrderAccepted with synthetic venue_order_id
+        venue_id = f"PAPER-{uuid.uuid4().hex[:8].upper()}"
+        accepted = OrderAccepted(
+            event_id=str(uuid.uuid4()),
+            client_order_id=order.client_order_id,
+            instrument_id=order.instrument_id,
+            strategy_id=order.strategy_id,
+            ts_event=ts,
+            ts_init=ts,
+            venue_order_id=venue_id,
+        )
+        self._bus.publish(f"events.order.{order.strategy_id}", accepted)
+
+        # MARKET orders fill immediately at current last price
+        if order.order_type in ("MARKET", "STOP_MARKET"):
+            self._fill_now(order)
+        else:
+            # LIMIT orders queue until price is reached
+            self._pending[order.client_order_id] = order
+            logger.debug("PaperExecutor: queued %s for deferred fill", order.client_order_id)
+
+    def cancel_order(self, client_order_id: str) -> None:
+        """Remove from pending queue; cancellation event handled by ExecutionEngine."""
+        self._pending.pop(client_order_id, None)
+        logger.debug("PaperExecutor: canceled pending order %s", client_order_id)
+
+    # ---- Candle-driven fill simulation ------------------------------------
+
+    def on_candle(self, instrument_id: str, close_price: Decimal) -> None:
+        """Process a closed candle — attempt to fill pending orders.
+
+        Called by ExecutionEngine (or BacktestEngine) on every closed bar.
+        """
+        to_fill = [
+            (coid, order)
+            for coid, order in list(self._pending.items())
+            if order.instrument_id == instrument_id
+            and order.status == OrderStatus.ACCEPTED
+        ]
+
+        for coid, order in to_fill:
+            fill_px = self._calc_fill_price(order, close_price)
+            self._fill_now(order, fill_px=fill_px)
+            self._pending.pop(coid, None)
+
+    # ---- Internal helpers -------------------------------------------------
+
+    def _fill_now(self, order: Order, fill_px: Optional[Decimal] = None) -> None:
+        """Emit an OrderFilled event for the order."""
+        if fill_px is None:
+            # Use last available candle close as fill price
+            candles = self._cache.get_candles(order.instrument_id, "1m", n=1)
+            if candles:
+                fill_px = candles[-1].close
+            elif order.price:
+                fill_px = order.price
+            else:
+                logger.warning(
+                    "PaperExecutor: no price available for %s, skipping fill",
+                    order.client_order_id,
+                )
+                return
+
+        ts = self._clock.timestamp_ms()
+        commission = fill_px * order.quantity * Decimal("0.0004")  # 0.04% taker fee
+
+        filled = OrderFilled(
+            event_id=str(uuid.uuid4()),
+            client_order_id=order.client_order_id,
+            instrument_id=order.instrument_id,
+            strategy_id=order.strategy_id,
+            ts_event=ts,
+            ts_init=ts,
+            trade_id=str(uuid.uuid4()),
+            order_side=order.side,
+            last_qty=order.quantity,
+            last_px=fill_px,
+            commission=commission,
+            position_id="",
+        )
+        self._bus.publish(f"events.order.{order.strategy_id}", filled)
+        logger.debug(
+            "PaperExecutor: filled %s at %s (qty=%s)",
+            order.client_order_id, fill_px, order.quantity,
+        )
+
+    def _calc_fill_price(self, order: Order, close_price: Decimal) -> Decimal:
+        """Apply slippage to simulate realistic fill price."""
+        if order.side == "BUY":
+            return close_price * (1 + self._slippage)
+        return close_price * (1 - self._slippage)

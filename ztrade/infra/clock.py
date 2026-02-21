@@ -21,7 +21,7 @@ class SystemClock(IClock):
     Returns UTC time from the system clock.
     """
 
-    def now(self) -> datetime:
+    def utc_now(self) -> datetime:
         return datetime.now(timezone.utc)
 
     def timestamp_ms(self) -> int:
@@ -42,7 +42,7 @@ class SimulatedClock(IClock):
             2020, 1, 1, tzinfo=timezone.utc
         )
 
-    def now(self) -> datetime:
+    def utc_now(self) -> datetime:
         return self._current_time
 
     def timestamp_ms(self) -> int:

@@ -1,0 +1,348 @@
+"""RiskEngine — 9-rule chain evaluation with HALTED state machine.
+
+Reference: SYSTEM_ARCHITECTURE_v7.md §12.5 (RiskEngine)
+
+Rule execution order:
+  Phase 1 — Reject first (fail-fast):
+    R1: Daily loss circuit breaker  → REJECT + HALTED
+    R4: Symbol daily loss           → REJECT
+    R7: Maximum leverage            → REJECT
+
+  Phase 2 — Quantity reduction (sequential):
+    R2: Single trade risk limit     → REDUCE
+    R3: Symbol position limit       → REDUCE
+    R5: Total margin limit          → REDUCE
+    R6: Same-direction exposure     → REDUCE
+
+  Phase 3 — Post-reduction validation:
+    Minimum effective value ($100)  → REJECT if qty too small
+
+  Phase 4 — Informational:
+    R8: Liquidation distance        → ALERT only
+
+EXIT signals bypass all rules and are always APPROVED.
+
+HALTED state:
+  - Entered when R1 triggers
+  - Blocks all new OPEN signals
+  - CLOSE/EXIT signals always pass
+  - Reset by calling reset_daily_state() (typically at 00:00 UTC)
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from decimal import Decimal
+from enum import Enum
+from typing import Optional
+
+from ztrade.core.events.market import SignalEvent, SignalType
+from ztrade.core.events.risk import RiskDecision, RiskDecisionEvent, RiskSnapshot
+from ztrade.core.interfaces import IClock, IMessageBus
+from ztrade.infra.cache import Cache
+
+from .position_sizer import PositionSizer
+from .rules import (
+    R1DailyLoss, R2SingleRisk, R3SymbolPosition, R4SymbolDailyLoss,
+    R5Margin, R6SameDirection, R7Leverage, R8Liquidation,
+    RiskContext, RuleOutcome,
+)
+
+logger = logging.getLogger(__name__)
+
+# Minimum notional value for an approved order (USD)
+MIN_EFFECTIVE_VALUE_USDT = Decimal("100")
+
+# Default instrument leverage (used when not configured per-instrument)
+DEFAULT_LEVERAGE = 10
+
+
+class EngineState(str, Enum):
+    READY = "READY"
+    HALTED = "HALTED"
+
+
+class RiskEngine:
+    """Evaluates signals through the 9-rule chain and publishes RiskDecisionEvents.
+
+    Subscribes to: events.signal.{strategy_id}  (wildcard: events.signal.*)
+    Publishes to:  events.risk_decision.{strategy_id}
+
+    Usage:
+        engine = RiskEngine(clock=clock, bus=bus, cache=cache)
+        engine.set_account_balance(Decimal("10000"))
+        # Then signals flow through automatically via MessageBus
+    """
+
+    def __init__(
+        self,
+        clock: IClock,
+        bus: IMessageBus,
+        cache: Cache,
+        sizer: Optional[PositionSizer] = None,
+        min_effective_value: Decimal = MIN_EFFECTIVE_VALUE_USDT,
+        default_leverage: int = DEFAULT_LEVERAGE,
+    ) -> None:
+        self._clock = clock
+        self._bus = bus
+        self._cache = cache
+        self._sizer = sizer or PositionSizer()
+        self._min_effective_value = min_effective_value
+        self._default_leverage = default_leverage
+        self._state = EngineState.READY
+
+        # Build rule instances with default thresholds
+        self._r1 = R1DailyLoss()
+        self._r2 = R2SingleRisk()
+        self._r3 = R3SymbolPosition()
+        self._r4 = R4SymbolDailyLoss()
+        self._r5 = R5Margin()
+        self._r6 = R6SameDirection()
+        self._r7 = R7Leverage()
+        self._r8 = R8Liquidation()
+
+        # Subscribe to all signal topics
+        self._bus.subscribe("events.signal.*", self._on_signal_event)
+        logger.info("RiskEngine initialized (state=READY)")
+
+    # ---- Public API -------------------------------------------------------
+
+    @property
+    def state(self) -> EngineState:
+        return self._state
+
+    @property
+    def is_halted(self) -> bool:
+        return self._state == EngineState.HALTED
+
+    def reset_daily_state(self) -> None:
+        """Reset HALTED state and daily PnL counters (call at 00:00 UTC)."""
+        self._state = EngineState.READY
+        self._cache.reset_daily_pnl()
+        logger.info("RiskEngine daily state reset (state=READY)")
+
+    # ---- Signal handler ---------------------------------------------------
+
+    def _on_signal_event(self, event: SignalEvent) -> None:
+        """Entry point for all incoming signals."""
+        decision_event = self.evaluate(event)
+        topic = f"events.risk_decision.{event.strategy_id}"
+        self._bus.publish(topic, decision_event)
+
+    def evaluate(self, event: SignalEvent) -> RiskDecisionEvent:
+        """Evaluate a SignalEvent and return a RiskDecisionEvent.
+
+        This is also callable directly (useful for testing).
+        """
+        # EXIT signals always pass
+        if event.signal_type == SignalType.EXIT:
+            return self._approved(event, event.quantity_hint or Decimal(0))
+
+        # HALTED blocks all opens
+        if self._state == EngineState.HALTED:
+            return self._rejected(
+                event,
+                triggered_rules=("R1",),
+                reason="RiskEngine is HALTED (daily loss circuit breaker active)",
+            )
+
+        ctx = self._build_context(event)
+        qty = event.quantity_hint or self._sizer.calculate(
+            balance=ctx.account_balance,
+            entry_price=ctx.entry_price,
+            stop_loss=event.stop_loss,
+        ) or Decimal(0)
+
+        if qty <= 0:
+            return self._rejected(
+                event,
+                triggered_rules=(),
+                reason="Calculated quantity is zero or negative",
+            )
+
+        original_qty = qty
+        triggered_rules: list[str] = []
+
+        # ---- Phase 1: Reject rules ----------------------------------------
+        for rule in (self._r1, self._r4, self._r7):
+            result = rule.check(qty, ctx)
+            if result.outcome == RuleOutcome.REJECT:
+                if rule.rule_id == "R1":
+                    self._state = EngineState.HALTED
+                    logger.error(
+                        "RiskEngine HALTED by %s: %s", rule.rule_id, result.reason
+                    )
+                triggered_rules.append(rule.rule_id)
+                return self._rejected(
+                    event,
+                    triggered_rules=tuple(triggered_rules),
+                    reason=result.reason,
+                    original_qty=original_qty,
+                )
+
+        # ---- Phase 2: Reduction rules -------------------------------------
+        for rule in (self._r2, self._r3, self._r5, self._r6):
+            result = rule.check(
+                qty,
+                ctx,
+                # R2 needs stop_loss passed separately
+                **({} if rule.rule_id != "R2" else {"stop_loss": event.stop_loss}),
+            )
+            if result.outcome == RuleOutcome.REDUCE:
+                triggered_rules.append(rule.rule_id)
+                qty = result.adjusted_qty if result.adjusted_qty is not None else qty
+                logger.info(
+                    "R%s reduced qty to %.6f: %s",
+                    rule.rule_id, qty, result.reason
+                )
+
+        # ---- Phase 3: Post-reduction minimum value check ------------------
+        notional = qty * ctx.entry_price
+        if notional < self._min_effective_value:
+            return self._rejected(
+                event,
+                triggered_rules=tuple(triggered_rules),
+                reason=(
+                    f"Notional value {notional:.2f} USDT below minimum "
+                    f"{self._min_effective_value:.2f} USDT after adjustments"
+                ),
+                original_qty=original_qty,
+            )
+
+        # ---- Phase 4: Alert-only rules ------------------------------------
+        r8_result = self._r8.check(qty, ctx)
+        if r8_result.outcome == RuleOutcome.ALERT:
+            logger.warning("R8 alert: %s", r8_result.reason)
+            triggered_rules.append("R8")
+
+        # ---- Approved -------------------------------------------------------
+        if triggered_rules:
+            return self._reduced(event, original_qty=original_qty, adjusted_qty=qty,
+                                 triggered_rules=tuple(triggered_rules))
+        return self._approved(event, qty)
+
+    # ---- Context builder --------------------------------------------------
+
+    def _build_context(self, event: SignalEvent) -> RiskContext:
+        account = self._cache.get_account()
+        balance = Decimal(str(account.get("balance", "0")))
+        used_margin = Decimal(str(account.get("used_margin", "0")))
+
+        symbol_pnl = self._cache.get_symbol_daily_pnl(event.instrument_id)
+        all_pnl = self._cache.get_all_daily_pnl()
+        account_daily_pnl = sum(all_pnl.values(), Decimal(0))
+
+        # Symbol position value
+        positions = self._cache.get_all_positions()
+        symbol_pos_value = Decimal(0)
+        same_dir_exposure = Decimal(0)
+        signal_is_long = event.signal_type == SignalType.LONG
+
+        for pos in positions.values():
+            if hasattr(pos, "instrument_id"):
+                qty = getattr(pos, "quantity", Decimal(0))
+                avg_px = getattr(pos, "avg_entry_price", Decimal(0))
+                notional = qty * avg_px
+                side = getattr(pos, "side", None)
+                if hasattr(side, "value"):
+                    side_str = side.value
+                else:
+                    side_str = str(side)
+
+                if getattr(pos, "instrument_id", None) == event.instrument_id:
+                    symbol_pos_value += notional
+
+                is_long_pos = side_str == "LONG"
+                if (signal_is_long and is_long_pos) or (not signal_is_long and not is_long_pos):
+                    same_dir_exposure += notional
+
+        # Use close price from last candle as entry price approximation
+        candles = self._cache.get_candles(event.instrument_id, "1m", n=1)
+        if candles:
+            entry_price = candles[-1].close
+        elif event.stop_loss:
+            # Fall back: use stop_loss as floor; entry_price unknown → use 0 (rules handle it)
+            entry_price = event.stop_loss
+        else:
+            entry_price = Decimal(0)
+
+        return RiskContext(
+            entry_price=entry_price,
+            instrument_id=event.instrument_id,
+            account_balance=balance,
+            used_margin=used_margin,
+            leverage=self._default_leverage,
+            account_daily_pnl=account_daily_pnl,
+            symbol_daily_pnl=symbol_pnl,
+            symbol_position_value=symbol_pos_value,
+            same_direction_exposure=same_dir_exposure,
+            signal_qty=event.quantity_hint,
+        )
+
+    # ---- Event factories --------------------------------------------------
+
+    def _build_snapshot(self, ctx: RiskContext) -> RiskSnapshot:
+        balance = ctx.account_balance or Decimal(1)
+        return RiskSnapshot(
+            account_daily_pnl_pct=ctx.account_daily_pnl / balance,
+            symbol_daily_pnl_pct=ctx.symbol_daily_pnl / balance,
+            margin_usage_pct=ctx.used_margin / balance,
+            same_direction_pct=ctx.same_direction_exposure / balance,
+            liquidation_distance_pct=ctx.liquidation_distance_pct,
+        )
+
+    def _approved(self, event: SignalEvent, qty: Decimal) -> RiskDecisionEvent:
+        ctx = self._build_context(event)
+        return RiskDecisionEvent(
+            event_id=str(uuid.uuid4()),
+            signal_event=event,
+            decision=RiskDecision.APPROVED,
+            triggered_rules=(),
+            original_quantity=qty,
+            adjusted_quantity=qty,
+            reason="",
+            risk_snapshot=self._build_snapshot(ctx),
+            ts_event=self._clock.timestamp_ms(),
+        )
+
+    def _reduced(
+        self,
+        event: SignalEvent,
+        original_qty: Decimal,
+        adjusted_qty: Decimal,
+        triggered_rules: tuple,
+    ) -> RiskDecisionEvent:
+        ctx = self._build_context(event)
+        return RiskDecisionEvent(
+            event_id=str(uuid.uuid4()),
+            signal_event=event,
+            decision=RiskDecision.REDUCED,
+            triggered_rules=triggered_rules,
+            original_quantity=original_qty,
+            adjusted_quantity=adjusted_qty,
+            reason=f"Quantity reduced by {', '.join(triggered_rules)}",
+            risk_snapshot=self._build_snapshot(ctx),
+            ts_event=self._clock.timestamp_ms(),
+        )
+
+    def _rejected(
+        self,
+        event: SignalEvent,
+        triggered_rules: tuple,
+        reason: str,
+        original_qty: Optional[Decimal] = None,
+    ) -> RiskDecisionEvent:
+        ctx = self._build_context(event)
+        oq = original_qty or event.quantity_hint or Decimal(0)
+        return RiskDecisionEvent(
+            event_id=str(uuid.uuid4()),
+            signal_event=event,
+            decision=RiskDecision.DENIED,
+            triggered_rules=triggered_rules,
+            original_quantity=oq,
+            adjusted_quantity=Decimal(0),
+            reason=reason,
+            risk_snapshot=self._build_snapshot(ctx),
+            ts_event=self._clock.timestamp_ms(),
+        )

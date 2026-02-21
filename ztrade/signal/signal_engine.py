@@ -1,0 +1,209 @@
+"""SignalEngine — strategy lifecycle management and signal dispatch.
+
+Reference: SYSTEM_ARCHITECTURE_v7.md §7.4 (SignalEngine)
+           ADR-018 §4 (SignalEvent routing)
+
+Responsibilities:
+1. Manage registered strategy instances.
+2. Route incoming CandleEvents to matching strategies.
+3. Apply R0 pre-filter (FilterChain) to each emitted Signal before publishing.
+4. Publish approved SignalEvents on the MessageBus.
+5. Route RiskDecisionEvents back to the originating strategy.
+
+R0 FilterChain rules (pre-risk checks):
+- Signal MUST include stop_loss.
+- LONG: stop_loss MUST be < candle.close (stop below entry).
+- SHORT: stop_loss MUST be > candle.close (stop above entry).
+- EXIT: stop_loss not required.
+
+Topic subscribed: events.candle.{instrument_id}.{interval}
+Topic published:  events.signal.{strategy_id}
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from typing import Optional
+
+from ztrade.core.entities.signal import Signal, SignalType
+from ztrade.core.events.market import CandleEvent, SignalEvent
+from ztrade.core.events.risk import RiskDecisionEvent
+from ztrade.core.interfaces import IClock, IMessageBus
+from ztrade.infra.cache import Cache
+
+from .base_strategy import BaseStrategy
+
+logger = logging.getLogger(__name__)
+
+
+class FilterChain:
+    """R0 pre-filter applied to every signal before risk engine evaluation.
+
+    Filters are stateless validators.  A signal is rejected if ANY filter
+    returns a non-None rejection reason string.
+    """
+
+    def validate(self, signal: Signal, candle: CandleEvent) -> Optional[str]:
+        """Validate signal against the candle that triggered it.
+
+        Returns:
+            None if the signal passes all filters.
+            str  with rejection reason if the signal is invalid.
+        """
+        if signal.signal_type == SignalType.EXIT:
+            return None  # EXIT signals bypass stop_loss requirement
+
+        if signal.stop_loss is None:
+            return "R0: stop_loss is required for non-EXIT signals"
+
+        if signal.signal_type == SignalType.LONG:
+            if signal.stop_loss >= candle.close:
+                return (
+                    f"R0: LONG stop_loss ({signal.stop_loss}) must be "
+                    f"< close ({candle.close})"
+                )
+
+        elif signal.signal_type == SignalType.SHORT:
+            if signal.stop_loss <= candle.close:
+                return (
+                    f"R0: SHORT stop_loss ({signal.stop_loss}) must be "
+                    f"> close ({candle.close})"
+                )
+
+        return None
+
+
+class SignalEngine:
+    """Orchestrates strategy execution and signal dispatch.
+
+    Usage:
+        engine = SignalEngine(clock=clock, bus=bus, cache=cache)
+        engine.register_strategy(my_strategy)
+        # Then SignalEngine subscribes automatically via MessageBus
+
+    Subscription happens on register_strategy().
+    Strategies are invoked synchronously within on_candle().
+    """
+
+    def __init__(self, clock: IClock, bus: IMessageBus, cache: Cache) -> None:
+        self._clock = clock
+        self._bus = bus
+        self._cache = cache
+        self._filter_chain = FilterChain()
+        # strategy_id -> strategy instance
+        self._strategies: dict[str, BaseStrategy] = {}
+        # instrument_id -> list of strategy_ids
+        self._instrument_strategies: dict[str, list[str]] = {}
+
+        # Subscribe to risk decisions to route back to strategies
+        self._bus.subscribe("events.risk_decision.*", self._on_risk_decision)
+
+    def register_strategy(self, strategy: BaseStrategy) -> None:
+        """Register a strategy and subscribe it to its required instruments.
+
+        Args:
+            strategy: A concrete BaseStrategy instance.
+
+        Raises:
+            ValueError: If a strategy with the same ID is already registered.
+        """
+        sid = strategy.strategy_id
+        if sid in self._strategies:
+            raise ValueError(f"Strategy '{sid}' is already registered")
+
+        self._strategies[sid] = strategy
+
+        for instrument_id in strategy.instruments:
+            if instrument_id not in self._instrument_strategies:
+                self._instrument_strategies[instrument_id] = []
+                # Subscribe to all intervals for this instrument via wildcard
+                topic = f"events.candle.{instrument_id}.*"
+                self._bus.subscribe(topic, self._on_candle)
+                logger.info("Subscribed to '%s'", topic)
+
+            if sid not in self._instrument_strategies[instrument_id]:
+                self._instrument_strategies[instrument_id].append(sid)
+
+        logger.info("Registered strategy '%s' for instruments %s", sid, strategy.instruments)
+
+    def unregister_strategy(self, strategy_id: str) -> None:
+        """Remove a strategy from the engine."""
+        if strategy_id not in self._strategies:
+            return
+
+        strategy = self._strategies.pop(strategy_id)
+        for instrument_id in strategy.instruments:
+            ids = self._instrument_strategies.get(instrument_id, [])
+            if strategy_id in ids:
+                ids.remove(strategy_id)
+
+        logger.info("Unregistered strategy '%s'", strategy_id)
+
+    def _on_candle(self, event: CandleEvent) -> None:
+        """Called by MessageBus for every candle event."""
+        if not event.is_closed:
+            return
+
+        strategy_ids = self._instrument_strategies.get(event.instrument_id, [])
+        for sid in list(strategy_ids):
+            strategy = self._strategies.get(sid)
+            if strategy is None:
+                continue
+            try:
+                signal = strategy.on_candle(event)
+            except Exception:
+                logger.error(
+                    "Strategy '%s' raised in on_candle: %s",
+                    sid, event.instrument_id, exc_info=True
+                )
+                continue
+
+            if signal is None:
+                continue
+
+            self._process_signal(signal, event)
+
+    def _process_signal(self, signal: Signal, candle: CandleEvent) -> None:
+        """Apply R0 filter and publish if signal is valid."""
+        rejection = self._filter_chain.validate(signal, candle)
+        if rejection:
+            logger.warning(
+                "Signal from '%s' rejected by FilterChain: %s",
+                signal.strategy_id,
+                rejection,
+            )
+            return
+
+        signal_event = SignalEvent(
+            signal_id=signal.signal_id or str(uuid.uuid4()),
+            strategy_id=signal.strategy_id,
+            instrument_id=signal.instrument_id,
+            signal_type=signal.signal_type,
+            stop_loss=signal.stop_loss,
+            take_profit=signal.take_profit,
+            quantity_hint=signal.quantity,
+            ts_event=self._clock.timestamp_ms(),
+        )
+
+        topic = f"events.signal.{signal.strategy_id}"
+        self._bus.publish(topic, signal_event)
+        logger.debug(
+            "Published %s signal for %s from strategy '%s'",
+            signal.signal_type.value,
+            signal.instrument_id,
+            signal.strategy_id,
+        )
+
+    def _on_risk_decision(self, event: RiskDecisionEvent) -> None:
+        """Route RiskDecisionEvent back to the originating strategy."""
+        sid = event.signal_event.strategy_id
+        strategy = self._strategies.get(sid)
+        if strategy is None:
+            return
+        try:
+            strategy.on_risk_decision(event)
+        except Exception:
+            logger.error(
+                "Strategy '%s' raised in on_risk_decision", sid, exc_info=True
+            )
