@@ -23,6 +23,8 @@ class NodeStatus(BaseModel):
     mode: str            # live / paper
     connections: ConnectionSnapshot
     heartbeat_ago_s: Optional[float] = None  # seconds since last heartbeat
+    symbols: list[str] = Field(default_factory=list)  # subscribed instruments
+    uptime_s: Optional[float] = None  # seconds since node started
 
 
 class CommandRequest(BaseModel):
@@ -121,6 +123,34 @@ class BacktestResponse(BaseModel):
     num_trades: int
     signal_rejection_rate_pct: float
     equity_curve: list[tuple[int, float]] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Webhook (TradingView)
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Trade Record (decision chain)
+# ---------------------------------------------------------------------------
+
+class TradeRecord(BaseModel):
+    trade_id: str                              # "{strategy}:{instrument}:{open_ts}"
+    strategy_id: str
+    instrument_id: str
+    side: str                                  # LONG / SHORT
+    open_time: str                             # ISO 8601 UTC
+    close_time: Optional[str] = None           # None if still open
+    entry_price: Decimal
+    exit_price: Optional[Decimal] = None
+    quantity: Decimal
+    realized_pnl: Optional[Decimal] = None
+    commission: Optional[Decimal] = None
+    net_pnl: Optional[Decimal] = None
+    is_open: bool = False
+    signal_source: str = "strategy"            # "tradingview_webhook" / strategy name
+    risk_checked: bool = True
+    risk_decision: str = "APPROVED"            # APPROVED / REDUCED / DENIED
+    ai_action: Optional[str] = None            # e.g. "PAUSE_STRATEGY" if AI intervened
 
 
 # ---------------------------------------------------------------------------

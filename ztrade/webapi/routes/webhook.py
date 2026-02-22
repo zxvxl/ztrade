@@ -30,11 +30,16 @@ async def tradingview_webhook(signal: WebhookSignal, request: Request):
       }
     """
     webhook_secret = os.environ.get("ZTRADE_WEBHOOK_SECRET", "")
-    if webhook_secret:
-        sig = request.headers.get("X-Webhook-Signature", "")
-        body = await request.body()
-        if not verify_webhook_signature(body, sig, webhook_secret):
-            raise HTTPException(status_code=403, detail="Invalid webhook signature")
+    if not webhook_secret:
+        # Webhook secret must be configured — open webhooks are a security risk.
+        raise HTTPException(
+            status_code=403,
+            detail="Webhook endpoint disabled: set ZTRADE_WEBHOOK_SECRET to enable",
+        )
+    sig = request.headers.get("X-Webhook-Signature", "")
+    body = await request.body()
+    if not verify_webhook_signature(body, sig, webhook_secret):
+        raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
     logger.info(
         "Webhook: %s %s on %s via %s",

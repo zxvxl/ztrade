@@ -248,21 +248,43 @@ class TestRisk:
 
 
 class TestWebhook:
-    def test_webhook_no_node_no_redis(self, client):
-        payload = {
-            "strategy": "ma_cross",
-            "exchange": "binance",
-            "instrument_id": "BTCUSDT",
-            "action": "LONG",
-        }
-        res = client.post("/api/v1/webhook/tradingview", json=payload)
+    _SECRET = "test-webhook-secret"
+    _PAYLOAD_DICT = {
+        "strategy": "ma_cross",
+        "exchange": "binance",
+        "instrument_id": "BTCUSDT",
+        "action": "LONG",
+    }
+
+    def _make_sig(self, body: bytes, secret: str) -> str:
+        import hashlib, hmac
+        return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
+    def test_webhook_no_secret_returns_403(self, client, monkeypatch):
+        """Webhook is disabled when ZTRADE_WEBHOOK_SECRET is not set."""
+        monkeypatch.delenv("ZTRADE_WEBHOOK_SECRET", raising=False)
+        res = client.post("/api/v1/webhook/tradingview", json=self._PAYLOAD_DICT)
+        assert res.status_code == 403
+
+    def test_webhook_no_node_no_redis(self, client, monkeypatch):
+        import json
+        monkeypatch.setenv("ZTRADE_WEBHOOK_SECRET", self._SECRET)
+        body = json.dumps(self._PAYLOAD_DICT).encode()
+        sig = self._make_sig(body, self._SECRET)
+        res = client.post(
+            "/api/v1/webhook/tradingview",
+            content=body,
+            headers={"Content-Type": "application/json", "X-Webhook-Signature": sig},
+        )
         assert res.status_code == 200
         data = res.json()
         assert data["received"] is True
         assert data["routed_to"] is None
 
-    def test_webhook_queued_via_redis(self, client):
+    def test_webhook_queued_via_redis(self, client, monkeypatch):
+        import json
         from unittest.mock import MagicMock
+        monkeypatch.setenv("ZTRADE_WEBHOOK_SECRET", self._SECRET)
         mock_redis = MagicMock()
         mock_redis.rpush = MagicMock(return_value=1)
         deps._redis_client = mock_redis
@@ -274,7 +296,13 @@ class TestWebhook:
             "action": "SHORT",
             "stop_loss": "2900",
         }
-        res = client.post("/api/v1/webhook/tradingview", json=payload)
+        body = json.dumps(payload).encode()
+        sig = self._make_sig(body, self._SECRET)
+        res = client.post(
+            "/api/v1/webhook/tradingview",
+            content=body,
+            headers={"Content-Type": "application/json", "X-Webhook-Signature": sig},
+        )
         assert res.status_code == 200
         assert res.json()["received"] is True
 

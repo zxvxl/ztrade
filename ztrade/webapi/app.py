@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from ztrade.webapi.auth import verify_api_key
-from ztrade.webapi.routes import nodes, positions, orders, risk, backtest, webhook, ws, ai
+from ztrade.webapi.routes import nodes, positions, orders, risk, backtest, webhook, ws, ai, config, trades
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +68,8 @@ app.include_router(risk.router,      prefix=_API_PREFIX, dependencies=_auth_deps
 app.include_router(backtest.router,  prefix=_API_PREFIX, dependencies=_auth_deps)
 app.include_router(webhook.router,   prefix=_API_PREFIX)
 app.include_router(ai.router,        prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(config.router,    prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(trades.router,    prefix=_API_PREFIX, dependencies=_auth_deps)
 app.include_router(ws.router)         # WebSocket at /ws
 
 

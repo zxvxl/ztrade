@@ -121,6 +121,7 @@ class Portfolio:
                 opening_fill=fill,
             )
             self._bus.publish(f"events.position.{fill.strategy_id}", event)
+            self._recalculate_used_margin()
             logger.info(
                 "Position opened: %s %s qty=%s @%s",
                 pos.side.value, fill.instrument_id,
@@ -150,6 +151,7 @@ class Portfolio:
                 self._bus.publish(f"events.position.{fill.strategy_id}", event)
                 # Remove from active positions but keep in cache for history
                 del self._positions[key]
+                self._recalculate_used_margin()
                 logger.info(
                     "Position closed: %s realized_pnl=%s",
                     fill.instrument_id, existing.realized_pnl,
@@ -170,6 +172,7 @@ class Portfolio:
                     trigger_fill=fill,
                 )
                 self._bus.publish(f"events.position.{fill.strategy_id}", event)
+                self._recalculate_used_margin()
                 logger.debug(
                     "Position changed: %s qty %s→%s",
                     fill.instrument_id, prev_qty, existing.quantity,
@@ -178,6 +181,19 @@ class Portfolio:
     def _update_daily_pnl(self, instrument_id: str, pnl: Decimal) -> None:
         current = self._cache.get_symbol_daily_pnl(instrument_id)
         self._cache.update_symbol_daily_pnl(instrument_id, current + pnl)
+
+    def _recalculate_used_margin(self) -> None:
+        """Recompute used_margin as sum of open position notional values.
+
+        For spot/paper mode: margin = quantity × avg_entry_price (1× leverage).
+        This keeps R5 (margin utilisation rule) accurate after every fill.
+        """
+        total = sum(
+            pos.quantity * pos.avg_entry_price
+            for pos in self._positions.values()
+            if not pos.is_closed
+        )
+        self._cache.update_account({"used_margin": str(total)})
 
     @staticmethod
     def _position_key(strategy_id: str, instrument_id: str) -> str:

@@ -160,6 +160,15 @@ createApp({
       aiDecisions: [],
       aiAuditLog: [],
 
+      // Runtime Config (Track A)
+      runtimeConfig: null,
+      configEdits: {},
+      configSaving: false,
+
+      // Trade Records (Track C)
+      trades: [],
+      tradesExpanded: {},
+
       // Polling
       _pollTimer: null,
     };
@@ -240,6 +249,8 @@ createApp({
       // Render charts after DOM update
       if (p === 'dashboard') nextTick(() => this.renderDashboardCharts());
       if (p === 'backtest' && this.btResult) nextTick(() => this.renderBtCharts());
+      if (p === 'config') nextTick(() => this.loadConfig());
+      if (p === 'trades') nextTick(() => this.loadTrades());
     },
 
     // ── Fetch ────────────────────────────────────────────────────────────────
@@ -459,6 +470,129 @@ createApp({
         this.addLog('ERROR', `Reject action failed: ${e.message}`);
       }
     },
+
+    // ── Runtime Config (Track A) ──────────────────────────────────────────────
+    openConfigPage() {
+      this.nav('config');
+    },
+
+    async loadConfig() {
+      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange;
+      if (!ex) return;
+      try {
+        const data = await get(`/config/${ex}`);
+        this.runtimeConfig = data;
+        // Initialize editable values from current params
+        this.configEdits = { ...data.params };
+      } catch(e) {
+        this.addLog('WARN', `Config load failed: ${e.message}`);
+      }
+    },
+
+    async saveConfig() {
+      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange;
+      if (!ex) return;
+      this.configSaving = true;
+      try {
+        // Convert all values to float
+        const params = {};
+        for (const [k, v] of Object.entries(this.configEdits)) {
+          params[k] = parseFloat(v);
+        }
+        const data = await api('PUT', `/config/${ex}`, { params });
+        this.runtimeConfig = data;
+        this.configEdits = { ...data.params };
+        this.addLog('INFO', `${ex}: 风控参数已更新`);
+      } catch(e) {
+        this.addLog('ERROR', `Config save failed: ${e.message}`);
+      } finally {
+        this.configSaving = false;
+      }
+    },
+
+    async resetConfig() {
+      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange;
+      if (!ex) return;
+      try {
+        const data = await api('DELETE', `/config/${ex}/reset`);
+        this.runtimeConfig = data;
+        this.configEdits = { ...data.params };
+        this.addLog('INFO', `${ex}: 风控参数已重置为默认值`);
+      } catch(e) {
+        this.addLog('ERROR', `Config reset failed: ${e.message}`);
+      }
+    },
+
+    configLabel(key) {
+      const labels = {
+        max_daily_loss_pct: '日最大亏损 % (R1)',
+        single_risk_pct: '单笔最大风险 % (R2)',
+        max_symbol_position_pct: '单品种最大仓位 % (R3)',
+        symbol_daily_loss_pct: '单品种日亏损 % (R4)',
+        max_margin_utilization: '保证金利用率上限 % (R5)',
+        same_dir_exposure_pct: '同向暴露上限 % (R6)',
+      };
+      return labels[key] || key;
+    },
+
+    configRange(key) {
+      const limits = {
+        max_daily_loss_pct: [0.1, 50],
+        single_risk_pct: [0.1, 20],
+        max_symbol_position_pct: [1, 100],
+        symbol_daily_loss_pct: [0.1, 20],
+        max_margin_utilization: [10, 100],
+        same_dir_exposure_pct: [1, 100],
+      };
+      return limits[key] || [0, 100];
+    },
+
+    // ── Trade Records (Track C) ───────────────────────────────────────────────
+    openTradesPage() {
+      this.nav('trades');
+    },
+
+    async loadTrades() {
+      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange;
+      if (!ex) return;
+      try {
+        this.trades = await get(`/trades/${ex}?limit=50`);
+      } catch(e) {
+        this.addLog('WARN', `Trades load failed: ${e.message}`);
+      }
+    },
+
+    toggleTrade(id) {
+      this.tradesExpanded = { ...this.tradesExpanded, [id]: !this.tradesExpanded[id] };
+    },
+
+    fmtUptime(s) {
+      if (s == null) return '—';
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      if (d > 0) return `${d}d ${h}h ${m}m`;
+      if (h > 0) return `${h}h ${m}m`;
+      return `${m}m`;
+    },
+
+    fmtIso(s) {
+      if (!s) return '—';
+      try { return new Date(s).toLocaleString('zh-CN', { hour12: false }); }
+      catch { return s; }
+    },
+
+    tradeSummary() {
+      const closed = this.trades.filter(t => !t.is_open);
+      if (!closed.length) return null;
+      const wins = closed.filter(t => (parseFloat(t.net_pnl) || 0) > 0).length;
+      const total_pnl = closed.reduce((a, t) => a + (parseFloat(t.net_pnl) || 0), 0);
+      return {
+        total: closed.length,
+        win_rate: closed.length ? (wins / closed.length * 100).toFixed(1) : 0,
+        total_pnl: total_pnl.toFixed(2),
+      };
+    },
   },
 
   // ── Template ──────────────────────────────────────────────────────────────
@@ -516,8 +650,16 @@ createApp({
       <div class="nav-item" :class="{active: page==='orders'}" @click="nav('orders')">
         <span class="nav-icon">📋</span><span class="nav-label">订单</span>
       </div>
+      <div class="nav-item" :class="{active: page==='trades'}" @click="openTradesPage()">
+        <span class="nav-icon">📝</span><span class="nav-label">交易记录</span>
+      </div>
       <div class="nav-item" :class="{active: page==='risk'}" @click="openRiskPage()">
         <span class="nav-icon">🛡</span><span class="nav-label">风控</span>
+      </div>
+
+      <div class="nav-section">配置</div>
+      <div class="nav-item" :class="{active: page==='config'}" @click="openConfigPage()">
+        <span class="nav-icon">⚙</span><span class="nav-label">参数配置</span>
       </div>
 
       <div class="nav-section">工具</div>
@@ -551,7 +693,7 @@ createApp({
     <!-- Top bar -->
     <header class="topbar">
       <div class="topbar-title">
-        {{ {dashboard:'总览', positions:'持仓', orders:'订单', risk:'风控', backtest:'回测', system:'系统控制', ai:'AI 控制台'}[page] }}
+        {{ {dashboard:'总览', positions:'持仓', orders:'订单', trades:'交易记录', risk:'风控', config:'参数配置', backtest:'回测', system:'系统控制', ai:'AI 控制台'}[page] }}
       </div>
       <div class="topbar-spacer"></div>
       <div class="node-chip" v-for="n in nodes" :key="n.exchange">
@@ -902,14 +1044,30 @@ createApp({
             <!-- Connections -->
             <div class="conn-grid">
               <div class="conn-item">
-                <span :class="dotClass(n.connections?.market_ws)"></span> 行情 WebSocket
+                <span :class="dotClass(n.connections?.market_ws)"></span> 行情 WS
+                <span style="color:var(--text-muted);font-size:10px;margin-left:4px">{{n.connections?.market_ws}}</span>
               </div>
               <div class="conn-item">
-                <span :class="dotClass(n.connections?.private_ws)"></span> 私有 WebSocket
+                <span :class="dotClass(n.connections?.private_ws)"></span> 私有 WS
+                <span style="color:var(--text-muted);font-size:10px;margin-left:4px">{{n.connections?.private_ws}}</span>
               </div>
               <div class="conn-item">
                 <span :class="dotClass(n.connections?.redis)"></span> Redis
+                <span style="color:var(--text-muted);font-size:10px;margin-left:4px">{{n.connections?.redis}}</span>
               </div>
+            </div>
+
+            <!-- Symbols + Uptime -->
+            <div style="margin:10px 0; display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+              <span style="color:var(--text-muted); font-size:11px">订阅标的:</span>
+              <span v-for="sym in (n.symbols || [])" :key="sym"
+                style="background:var(--bg-card);border:1px solid var(--border);border-radius:4px;padding:1px 8px;font-size:11px;color:var(--accent)">
+                {{ sym }}
+              </span>
+              <span v-if="!(n.symbols || []).length" style="color:var(--text-muted);font-size:11px">—</span>
+              <span v-if="n.uptime_s != null" style="margin-left:auto;color:var(--text-muted);font-size:11px">
+                运行时长: {{ fmtUptime(n.uptime_s) }}
+              </span>
             </div>
 
             <!-- Commands -->
@@ -951,6 +1109,159 @@ createApp({
             <div class="empty" v-if="!logs.length">等待日志...</div>
           </div>
         </div>
+      </div>
+
+      <!-- ════════════ TRADE RECORDS ════════════ -->
+      <div v-show="page==='trades'">
+        <div class="page-header">
+          <div class="page-title">交易记录</div>
+          <div class="page-sub">完整决策链：信号 → 风控 → 执行 → 结果</div>
+          <button class="btn btn-ghost btn-sm" style="margin-left:auto" @click="loadTrades()">刷新</button>
+        </div>
+
+        <!-- Summary cards -->
+        <div class="grid-4" v-if="tradeSummary()">
+          <div class="stat-card">
+            <div class="stat-label">已关闭交易</div>
+            <div class="stat-value">{{ tradeSummary().total }}</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">胜率</div>
+            <div class="stat-value text-green">{{ tradeSummary().win_rate }}%</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">净盈亏</div>
+            <div class="stat-value" :class="pnlClass(tradeSummary().total_pnl)">
+              {{ fmtUSD(tradeSummary().total_pnl) }}
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">开仓中</div>
+            <div class="stat-value text-blue">{{ trades.filter(t=>t.is_open).length }}</div>
+          </div>
+        </div>
+
+        <!-- Trade list -->
+        <div class="card">
+          <div class="table-wrap" v-if="trades.length">
+            <table>
+              <thead><tr>
+                <th>状态</th><th>标的</th><th>策略</th><th>方向</th>
+                <th>开仓时间</th><th class="text-right">成交均价</th>
+                <th class="text-right">净盈亏</th><th>AI干预</th><th></th>
+              </tr></thead>
+              <tbody>
+                <template v-for="t in trades" :key="t.trade_id">
+                  <tr @click="toggleTrade(t.trade_id)" style="cursor:pointer">
+                    <td>
+                      <span v-if="t.is_open" style="color:#ffa502;font-size:11px">● 持仓中</span>
+                      <span v-else style="color:#8892a4;font-size:11px">○ 已关闭</span>
+                    </td>
+                    <td class="text-blue">{{ t.instrument_id }}</td>
+                    <td class="text-muted">{{ t.strategy_id }}</td>
+                    <td><span class="badge" :class="t.side.toLowerCase()">{{ t.side }}</span></td>
+                    <td class="text-muted" style="font-size:11px">{{ fmtIso(t.open_time) }}</td>
+                    <td class="text-right">{{ fmtUSD(t.entry_price) }}</td>
+                    <td class="text-right" :class="t.net_pnl != null ? pnlClass(t.net_pnl) : ''">
+                      {{ t.net_pnl != null ? fmtUSD(t.net_pnl) : '持仓中' }}
+                    </td>
+                    <td>
+                      <span v-if="t.ai_action" style="color:#ffa502;font-size:11px">{{ t.ai_action }}</span>
+                      <span v-else style="color:var(--text-muted);font-size:11px">—</span>
+                    </td>
+                    <td style="color:var(--text-muted);font-size:11px">
+                      {{ tradesExpanded[t.trade_id] ? '▲' : '▼' }}
+                    </td>
+                  </tr>
+                  <!-- Expanded decision chain row -->
+                  <tr v-if="tradesExpanded[t.trade_id]" :key="t.trade_id+'_detail'">
+                    <td colspan="9" style="background:var(--bg-panel);padding:12px 16px">
+                      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;font-size:12px">
+                        <div>
+                          <div style="color:var(--text-muted);margin-bottom:4px">信号来源</div>
+                          <div>{{ t.signal_source }}</div>
+                        </div>
+                        <div>
+                          <div style="color:var(--text-muted);margin-bottom:4px">风控结果</div>
+                          <div :style="{color: t.risk_decision==='APPROVED'?'#00d4aa':t.risk_decision==='REDUCED'?'#ffa502':'#ff4757'}">
+                            {{ t.risk_decision }}
+                          </div>
+                        </div>
+                        <div>
+                          <div style="color:var(--text-muted);margin-bottom:4px">平仓价 / 时间</div>
+                          <div>{{ t.exit_price ? fmtUSD(t.exit_price) : '—' }}</div>
+                          <div style="color:var(--text-muted);font-size:10px">{{ t.close_time ? fmtIso(t.close_time) : '未平仓' }}</div>
+                        </div>
+                        <div>
+                          <div style="color:var(--text-muted);margin-bottom:4px">手续费 / 毛盈亏</div>
+                          <div>{{ t.commission != null ? fmtUSD(t.commission) : '—' }}</div>
+                          <div :class="t.realized_pnl != null ? pnlClass(t.realized_pnl) : ''">
+                            {{ t.realized_pnl != null ? fmtUSD(t.realized_pnl) : '—' }}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+          <div class="empty" v-else>暂无交易记录 — 开仓后显示决策链</div>
+        </div>
+      </div>
+
+      <!-- ════════════ PARAM CONFIG ════════════ -->
+      <div v-show="page==='config'">
+        <div class="page-header">
+          <div class="page-title">参数配置</div>
+          <div class="page-sub">运行时热更新 — 无需重启进程即可生效</div>
+          <button class="btn btn-ghost btn-sm" style="margin-left:auto;margin-right:8px" @click="resetConfig()">恢复默认</button>
+          <button class="btn btn-primary btn-sm" @click="saveConfig()" :disabled="configSaving">
+            <span class="spinner" v-if="configSaving"></span>
+            {{ configSaving ? '保存中...' : '保存' }}
+          </button>
+        </div>
+
+        <div v-if="runtimeConfig" class="card">
+          <div class="card-title">风控规则参数</div>
+          <div style="display:grid;gap:20px;margin-top:8px">
+            <div v-for="(val, key) in runtimeConfig.params" :key="key"
+                 style="display:grid;grid-template-columns:240px 1fr 80px;align-items:center;gap:16px">
+              <div>
+                <div style="font-size:13px;color:var(--text-primary)">{{ configLabel(key) }}</div>
+                <div style="font-size:11px;color:var(--text-muted)">范围: {{ configRange(key)[0] }} ~ {{ configRange(key)[1] }}%</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px">
+                <input type="range"
+                  :min="configRange(key)[0]" :max="configRange(key)[1]" :step="0.1"
+                  v-model.number="configEdits[key]"
+                  style="flex:1;accent-color:var(--accent)"
+                />
+              </div>
+              <div>
+                <input type="number"
+                  :min="configRange(key)[0]" :max="configRange(key)[1]" :step="0.1"
+                  v-model.number="configEdits[key]"
+                  style="width:72px;text-align:right;padding:4px 6px;background:var(--bg-card);border:1px solid var(--border);border-radius:4px;color:var(--text-primary);font-size:13px"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
+            <div style="color:var(--text-muted);font-size:12px">
+              连接节点: {{ runtimeConfig.exchange }} · 修改后立即对新信号生效
+            </div>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-ghost btn-sm" @click="loadConfig()">刷新</button>
+              <button class="btn btn-ghost btn-sm" @click="resetConfig()">恢复默认</button>
+              <button class="btn btn-primary btn-sm" @click="saveConfig()" :disabled="configSaving">
+                {{ configSaving ? '保存中...' : '保存生效' }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="empty" v-else>节点未在线 — 请先启动 TradingNode</div>
       </div>
 
       <!-- ════════════ AI CONSOLE ════════════ -->

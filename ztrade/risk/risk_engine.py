@@ -83,6 +83,7 @@ class RiskEngine:
         sizer: Optional[PositionSizer] = None,
         min_effective_value: Decimal = MIN_EFFECTIVE_VALUE_USDT,
         default_leverage: int = DEFAULT_LEVERAGE,
+        runtime_config=None,
     ) -> None:
         self._clock = clock
         self._bus = bus
@@ -91,8 +92,9 @@ class RiskEngine:
         self._min_effective_value = min_effective_value
         self._default_leverage = default_leverage
         self._state = EngineState.READY
+        self._runtime_config = runtime_config  # Optional[RuntimeConfig]
 
-        # Build rule instances with default thresholds
+        # Build rule instances (defaults or from runtime_config)
         self._r1 = R1DailyLoss()
         self._r2 = R2SingleRisk()
         self._r3 = R3SymbolPosition()
@@ -101,6 +103,8 @@ class RiskEngine:
         self._r6 = R6SameDirection()
         self._r7 = R7Leverage()
         self._r8 = R8Liquidation()
+        if runtime_config is not None:
+            self.update_params()
 
         # Subscribe to all signal topics
         self._bus.subscribe("events.signal.*", self._on_signal_event)
@@ -121,6 +125,27 @@ class RiskEngine:
         self._state = EngineState.READY
         self._cache.reset_daily_pnl()
         logger.info("RiskEngine daily state reset (state=READY)")
+
+    def update_params(self) -> None:
+        """Rebuild rule instances using current RuntimeConfig values.
+
+        Call this after updating RuntimeConfig to apply new thresholds
+        without restarting the process.
+        """
+        rt = self._runtime_config
+        if rt is None:
+            return
+
+        def _pct(key: str, default: float) -> Decimal:
+            return Decimal(str(rt.get(key, default) / 100.0))
+
+        self._r1 = R1DailyLoss(limit=_pct("max_daily_loss_pct", 5.0))
+        self._r2 = R2SingleRisk(limit=_pct("single_risk_pct", 2.0))
+        self._r3 = R3SymbolPosition(limit=_pct("max_symbol_position_pct", 30.0))
+        self._r4 = R4SymbolDailyLoss(limit=_pct("symbol_daily_loss_pct", 3.0))
+        self._r5 = R5Margin(limit=_pct("max_margin_utilization", 80.0))
+        self._r6 = R6SameDirection(limit=_pct("same_dir_exposure_pct", 50.0))
+        logger.info("RiskEngine rules updated from RuntimeConfig")
 
     # ---- Signal handler ---------------------------------------------------
 

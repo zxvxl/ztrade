@@ -95,11 +95,18 @@ def list_nodes() -> list[NodeStatus]:
             private_ws=snap_data.get("private_ws", "unknown"),
             redis=snap_data.get("redis", "unknown"),
         )
+        start_time = getattr(node, "_start_time", None)
+        uptime = (time.time() - start_time) if start_time else None
+        symbols = getattr(node, "_symbols", None) or (
+            getattr(node, "_config", {}).get("symbols", []) if hasattr(node, "_config") else []
+        )
         statuses.append(NodeStatus(
             exchange=exchange,
             state=node.state.value,
             mode=getattr(node, "_mode", "unknown"),
             connections=snap,
+            symbols=symbols,
+            uptime_s=round(uptime, 1) if uptime is not None else None,
         ))
 
     # Also read any nodes known only via Redis

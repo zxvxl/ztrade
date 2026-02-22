@@ -77,15 +77,15 @@ class TestWebhookSignature:
     _PAYLOAD = b'{"strategy":"ma_cross","exchange":"binance","instrument_id":"BTCUSDT","action":"LONG","price":42000}'
 
     def test_no_secret_env_passes_without_signature(self, client, monkeypatch):
-        """When ZTRADE_WEBHOOK_SECRET is not set, webhook is open."""
+        """When ZTRADE_WEBHOOK_SECRET is not set, webhook returns 403 (disabled)."""
         monkeypatch.delenv("ZTRADE_WEBHOOK_SECRET", raising=False)
         resp = client.post(
             "/api/v1/webhook/tradingview",
             content=self._PAYLOAD,
             headers={"Content-Type": "application/json"},
         )
-        # 200 or 404/422 are fine (node may not be registered) — but NOT 403
-        assert resp.status_code != 403
+        # Security requirement: webhook is disabled when no secret is configured
+        assert resp.status_code == 403
 
     def test_correct_signature_returns_non_403(self, client, monkeypatch):
         """Valid HMAC-SHA256 signature is accepted."""

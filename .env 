@@ -1,0 +1,34 @@
+# Z-Trade Environment Variables
+# Copy this file to .env and fill in your values.
+# NEVER commit .env to version control.
+
+# Application
+APP_MODE=paper
+LOG_LEVEL=INFO
+
+# Redis
+REDIS_HOST=localhost
+REDIS_PORT=6379
+REDIS_PASSWORD=
+
+# Exchange API Keys - Binance
+BINANCE_API_KEY=
+BINANCE_API_SECRET=
+
+# Exchange API Keys - OKX
+OKX_API_KEY=3bd79b5b-038a-4732-a117-27133d8c539c
+OKX_SECRET=57CCBE03AF83D51FD23821D63A81A128
+OKX_PASSPHRASE=Zl+08+22*03*09
+
+# Exchange API Keys - Bybit
+BYBIT_API_KEY=
+BYBIT_API_SECRET=
+
+# Webhook
+WEBHOOK_TOKEN=
+
+# ==========================================
+# Telegram Bot (@Zz_okx_bot)
+# ==========================================
+TELEGRAM_BOT_TOKEN=8225431488:AAHGMzcic4r1O-2GnygEVMBxMS86omfsUpc
+TELEGRAM_CHAT_ID=7648678953

@@ -88,12 +88,14 @@ class TradingNode:
         self._connection_manager = None
         self._command_handler = None
         self._md_adapter = None       # OKX/live market data adapter
+        self._runtime_config = None   # RuntimeConfig for hot-reload
 
         # Background threads
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._cmd_thread: Optional[threading.Thread] = None
         self._daily_reset_thread: Optional[threading.Thread] = None
         self._running = False
+        self._start_time: Optional[float] = None  # epoch seconds when start() called
 
     # ---- Public API -------------------------------------------------------
 
@@ -103,6 +105,7 @@ class TradingNode:
 
     def start(self) -> None:
         """Run the 5-stage startup sequence; block until RUNNING or raise."""
+        self._start_time = time.time()
         logger.info("TradingNode[%s] starting (mode=%s)", self._exchange, self._mode)
         try:
             self._stage1_load_config()
@@ -210,6 +213,13 @@ class TradingNode:
         self._bus = MessageBus()
         self._cache = Cache(exchange=self._exchange, redis_client=self._redis)
 
+        # Runtime config (hot-reload of risk parameters without restart)
+        from ztrade.infra.runtime_config import RuntimeConfig
+        self._runtime_config = RuntimeConfig(
+            redis_client=self._redis,
+            exchange=self._exchange,
+        )
+
         # Data engine
         self._data_engine = DataEngine(clock=self._clock, bus=self._bus, cache=self._cache)
 
@@ -221,6 +231,7 @@ class TradingNode:
             clock=self._clock,
             bus=self._bus,
             cache=self._cache,
+            runtime_config=self._runtime_config,
         )
 
         # Signal engine

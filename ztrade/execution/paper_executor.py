@@ -89,8 +89,18 @@ class PaperExecutor(IExecutor):
         self._bus.publish(f"events.order.{order.strategy_id}", accepted)
 
         # MARKET orders fill immediately at current last price
-        if order.order_type in ("MARKET", "STOP_MARKET"):
+        if order.order_type == "MARKET":
             self._fill_now(order)
+        elif order.order_type == "STOP_MARKET":
+            # STOP_MARKET: queue and wait for price to cross stop_price on candle close.
+            # Trigger condition:
+            #   SELL stop (long protection): close_price <= stop_price
+            #   BUY  stop (short protection): close_price >= stop_price
+            self._pending[order.client_order_id] = order
+            logger.debug(
+                "PaperExecutor: STOP_MARKET queued %s stop_price=%s side=%s",
+                order.client_order_id, order.stop_price, order.side,
+            )
         else:
             # LIMIT orders queue until price is reached
             self._pending[order.client_order_id] = order
@@ -116,7 +126,25 @@ class PaperExecutor(IExecutor):
         ]
 
         for coid, order in to_fill:
-            fill_px = self._calc_fill_price(order, close_price)
+            if order.order_type == "STOP_MARKET":
+                # Only trigger if price has crossed the stop level
+                stop = order.stop_price
+                if stop is None:
+                    # No stop price set — fill immediately (degenerate case)
+                    triggered = True
+                elif order.side == "SELL":
+                    triggered = close_price <= stop  # long position stop
+                else:  # BUY
+                    triggered = close_price >= stop  # short position stop
+
+                if not triggered:
+                    continue  # keep waiting in pending queue
+
+                # Fill at close price (best approximation for next-bar fill)
+                fill_px = close_price
+            else:
+                fill_px = self._calc_fill_price(order, close_price)
+
             self._fill_now(order, fill_px=fill_px)
             self._pending.pop(coid, None)
 
