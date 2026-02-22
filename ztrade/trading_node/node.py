@@ -230,16 +230,20 @@ class TradingNode:
             cache=self._cache,
         )
 
-        # Executor: OKX live executor in live mode, paper otherwise
-        if self._mode == "live" and self._exchange in ("okx", "OKX"):
-            from ztrade.execution.adapters.okx_executor import OKXExecutor
-            executor = OKXExecutor(
-                api_key=self._config.get("okx_api_key", ""),
-                api_secret=self._config.get("okx_api_secret", ""),
-                passphrase=self._config.get("okx_passphrase", ""),
-                demo=self._config.get("okx_demo", False),
+        # ── Executor: use registry — zero changes needed when adding new exchanges ──
+        from ztrade.adapters.registry import get_registry
+        _registry = get_registry()
+
+        live_executor = _registry.create_executor(
+            exchange=self._exchange,
+            mode=self._mode,
+            config=self._config,
+        )
+        if live_executor is not None:
+            executor = live_executor
+            logger.info(
+                "[Stage 4] Using %s live executor", self._exchange.upper()
             )
-            logger.info("[Stage 4] Using OKXExecutor (live mode)")
         else:
             executor = PaperExecutor(
                 clock=self._clock,
@@ -248,20 +252,22 @@ class TradingNode:
             )
             logger.info("[Stage 4] Using PaperExecutor (%s mode)", self._mode)
 
-        # Market data adapter: OKX live WS in live mode
-        self._md_adapter = None
-        if self._mode == "live" and self._exchange in ("okx", "OKX"):
-            symbols = self._config.get("symbols", [])
-            if symbols:
-                from ztrade.data.adapters.okx_md import OKXMarketDataAdapter
-                self._md_adapter = OKXMarketDataAdapter(
-                    symbols=symbols,
-                    data_engine=self._data_engine,
-                    demo=self._config.get("okx_demo", False),
-                    on_degraded=self._on_degraded,
-                )
-                self._md_adapter.start()
-                logger.info("[Stage 4] OKXMarketDataAdapter started for %s", symbols)
+        # ── Market data adapter: use registry ────────────────────────────────
+        self._md_adapter = _registry.create_md_adapter(
+            exchange=self._exchange,
+            mode=self._mode,
+            symbols=self._config.get("symbols", []),
+            data_engine=self._data_engine,
+            on_degraded=self._on_degraded,
+            config=self._config,
+        )
+        if self._md_adapter is not None:
+            self._md_adapter.start()
+            logger.info(
+                "[Stage 4] %s MD adapter started for %s",
+                self._exchange.upper(),
+                self._config.get("symbols", []),
+            )
 
         order_processor = OrderProcessor(cache=self._cache, bus=self._bus)
         self._execution_engine = ExecutionEngine(

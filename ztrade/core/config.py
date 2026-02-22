@@ -28,6 +28,15 @@ class TradingConfig(BaseModel):
     okx_passphrase: Optional[str] = None
     okx_demo: bool = False                 # True → paper-trading sandbox
 
+    # ── Binance credentials ───────────────────────────────────────────────────
+    binance_api_key: Optional[str] = None
+    binance_api_secret: Optional[str] = None
+
+    # ── Bybit credentials (future) ────────────────────────────────────────────
+    bybit_api_key: Optional[str] = None
+    bybit_api_secret: Optional[str] = None
+    bybit_passphrase: Optional[str] = None
+
     # ── AI layer ──────────────────────────────────────────────────────────────
     anthropic_api_key: Optional[str] = None
     telegram_token: Optional[str] = None
@@ -69,25 +78,49 @@ class TradingConfig(BaseModel):
             redis_url=os.getenv("REDIS_URL"),
             api_key=os.getenv("ZTRADE_API_KEY"),
             webhook_secret=os.getenv("ZTRADE_WEBHOOK_SECRET"),
+            # OKX
             okx_api_key=os.getenv("OKX_API_KEY"),
             okx_api_secret=os.getenv("OKX_API_SECRET"),
             okx_passphrase=os.getenv("OKX_PASSPHRASE"),
             okx_demo=os.getenv("OKX_DEMO", "false").lower() == "true",
+            # Binance
+            binance_api_key=os.getenv("BINANCE_API_KEY"),
+            binance_api_secret=os.getenv("BINANCE_API_SECRET"),
+            # Bybit
+            bybit_api_key=os.getenv("BYBIT_API_KEY"),
+            bybit_api_secret=os.getenv("BYBIT_API_SECRET"),
+            bybit_passphrase=os.getenv("BYBIT_PASSPHRASE"),
+            # AI
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),
             telegram_token=os.getenv("TELEGRAM_TOKEN"),
             telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID"),
         )
 
     def to_node_config(self) -> dict:
-        """Convert to the dict format expected by TradingNode(config=...)."""
+        """Convert to the dict format expected by TradingNode(config=...).
+
+        Returns ALL exchange credentials so the adapter registry can pick
+        what it needs for the configured exchange — no code change required
+        when switching exchanges.
+        """
         return {
-            "symbols":        self.symbols,
+            "symbols":   self.symbols,
+            "log_level": self.log_level,
+            # OKX
             "okx_api_key":    self.okx_api_key,
             "okx_api_secret": self.okx_api_secret,
             "okx_passphrase": self.okx_passphrase,
             "okx_demo":       self.okx_demo,
-            "anthropic_api_key":  self.anthropic_api_key,
-            "telegram_token":     self.telegram_token,
-            "telegram_chat_id":   self.telegram_chat_id,
-            "audit_log":          self.audit_log,
+            # Binance
+            "binance_api_key":    self.binance_api_key,
+            "binance_api_secret": self.binance_api_secret,
+            # Bybit
+            "bybit_api_key":    self.bybit_api_key,
+            "bybit_api_secret": self.bybit_api_secret,
+            "bybit_passphrase": self.bybit_passphrase,
+            # AI
+            "anthropic_api_key": self.anthropic_api_key,
+            "telegram_token":    self.telegram_token,
+            "telegram_chat_id":  self.telegram_chat_id,
+            "audit_log":         self.audit_log,
         }
