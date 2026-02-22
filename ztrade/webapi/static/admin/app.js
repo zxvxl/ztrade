@@ -7,9 +7,22 @@ const { createApp, ref, computed, watch, onMounted, onUnmounted, nextTick } = Vu
 const API = '/api/v1';
 
 async function api(method, path, body) {
-  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  const apiKey = localStorage.getItem('ztrade_api_key') || '';
+  const opts = {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Api-Key': apiKey,
+    },
+  };
   if (body) opts.body = JSON.stringify(body);
   const res = await fetch(API + path, opts);
+  if (res.status === 401) {
+    // Key invalid — clear stored key and reload to show login screen
+    localStorage.removeItem('ztrade_api_key');
+    window._ztrade_app && (window._ztrade_app.authenticated = false);
+    throw new Error('Unauthorized — please reconnect');
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || res.statusText);
@@ -100,6 +113,11 @@ createApp({
   // ── Data ────────────────────────────────────────────────────────────────
   data() {
     return {
+      // Auth
+      authenticated: !!localStorage.getItem('ztrade_api_key'),
+      loginKey: '',
+      loginError: '',
+
       page: 'dashboard',
 
       // Node data
@@ -129,12 +147,18 @@ createApp({
       // WebSocket
       ws: null,
       wsConnected: false,
+      wsRetryDelay: 1000,
 
       // Confirm dialog
       confirm: { show: false, title: '', msg: '', ok: null },
 
       // Command loading state
       cmdLoading: {},
+
+      // AI Console
+      aiStatus: null,
+      aiDecisions: [],
+      aiAuditLog: [],
 
       // Polling
       _pollTimer: null,
@@ -165,6 +189,8 @@ createApp({
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
   async mounted() {
+    window._ztrade_app = this;
+    if (!this.authenticated) return;  // wait for login
     await this.fetchAll();
     this.connectWS();
     this._pollTimer = setInterval(() => this.fetchAll(), 10000);
@@ -177,6 +203,36 @@ createApp({
 
   // ── Methods ───────────────────────────────────────────────────────────────
   methods: {
+
+    // ── Auth ─────────────────────────────────────────────────────────────────
+    async doLogin() {
+      if (!this.loginKey.trim()) {
+        this.loginError = '请输入 API Key';
+        return;
+      }
+      // If no ZTRADE_API_KEY is configured on server, any key passes.
+      // Try a lightweight request to validate.
+      localStorage.setItem('ztrade_api_key', this.loginKey.trim());
+      try {
+        await api('GET', '/nodes');
+        this.authenticated = true;
+        this.loginError = '';
+        window._ztrade_app = this;
+        await this.fetchAll();
+        this.connectWS();
+      } catch(e) {
+        localStorage.removeItem('ztrade_api_key');
+        this.loginError = e.message.includes('Unauthorized') ? 'API Key 错误' : ('连接失败: ' + e.message);
+      }
+    },
+
+    doLogout() {
+      localStorage.removeItem('ztrade_api_key');
+      this.authenticated = false;
+      this.loginKey = '';
+      this.loginError = '';
+      if (this.ws) { this.ws.close(); this.ws = null; }
+    },
 
     // ── Navigation ──────────────────────────────────────────────────────────
     nav(p) {
@@ -278,13 +334,16 @@ createApp({
 
       this.ws.onopen = () => {
         this.wsConnected = true;
+        this.wsRetryDelay = 1000;
         this.addLog('INFO', 'WebSocket connected');
       };
 
       this.ws.onclose = () => {
         this.wsConnected = false;
-        this.addLog('WARN', 'WebSocket disconnected — reconnecting in 5s');
-        setTimeout(() => this.connectWS(), 5000);
+        const delay = this.wsRetryDelay;
+        this.addLog('WARN', `WebSocket disconnected — reconnecting in ${(delay / 1000).toFixed(0)}s`);
+        setTimeout(() => this.connectWS(), delay);
+        this.wsRetryDelay = Math.min(delay * 2, 30000);
       };
 
       this.ws.onerror = () => {
@@ -357,11 +416,86 @@ createApp({
       this.nav('system');
       this.fetchNodes();
     },
+
+    // ── AI Console ────────────────────────────────────────────────────────────
+    openAIPage() {
+      this.nav('ai');
+      this.loadAI();
+    },
+
+    async loadAI() {
+      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange || 'binance';
+      try {
+        const status = await get(`/ai/${ex}/status`);
+        this.aiStatus = status;
+        this.aiDecisions = status.recent_decisions || [];
+      } catch(e) {
+        console.warn('AI status load failed:', e);
+      }
+      try {
+        this.aiAuditLog = await get(`/ai/${ex}/audit?n=20`);
+      } catch(e) {
+        console.warn('AI audit load failed:', e);
+      }
+    },
+
+    async approveAction(actionId) {
+      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange || 'binance';
+      try {
+        await post(`/ai/${ex}/action/${actionId}`, { approve: true, reason: '' });
+        await this.loadAI();
+      } catch(e) {
+        this.addLog('ERROR', `Approve action failed: ${e.message}`);
+      }
+    },
+
+    async rejectAction(actionId) {
+      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange || 'binance';
+      const reason = prompt('拒绝原因（可选）:') || 'manual_ui';
+      try {
+        await post(`/ai/${ex}/action/${actionId}`, { approve: false, reason });
+        await this.loadAI();
+      } catch(e) {
+        this.addLog('ERROR', `Reject action failed: ${e.message}`);
+      }
+    },
   },
 
   // ── Template ──────────────────────────────────────────────────────────────
   template: `
-<div class="layout">
+<!-- ── Login Screen ─────────────────────────────────────────────── -->
+<div v-if="!authenticated" class="login-screen">
+  <div class="login-box">
+    <div class="login-logo">
+      <div class="logo-mark" style="font-size:2rem;margin-bottom:8px">Z</div>
+      <div style="font-size:1.4rem;font-weight:700;color:var(--text-primary)">Z<span style="color:var(--accent)">-Trade</span></div>
+      <div style="color:var(--text-muted);font-size:0.85rem;margin-top:4px">OKX 自动化交易系统</div>
+    </div>
+    <div style="margin-top:32px">
+      <div style="color:var(--text-secondary);font-size:0.85rem;margin-bottom:6px">API Key</div>
+      <input
+        v-model="loginKey"
+        type="password"
+        placeholder="输入管理 API Key..."
+        style="width:100%;padding:10px 12px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:0.95rem;outline:none;box-sizing:border-box"
+        @keyup.enter="doLogin"
+        @input="loginError=''"
+      />
+      <div v-if="loginError" style="color:#ff4757;font-size:0.8rem;margin-top:6px">{{ loginError }}</div>
+      <button
+        class="btn"
+        style="width:100%;margin-top:14px;padding:10px;font-size:0.95rem"
+        @click="doLogin"
+      >连接</button>
+      <div style="color:var(--text-muted);font-size:0.75rem;margin-top:12px;text-align:center">
+        未配置 ZTRADE_API_KEY 时直接点击连接即可
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ── Main Dashboard (authenticated) ───────────────────────────── -->
+<div v-else class="layout">
 
   <!-- ── Sidebar ──────────────────────────────────────────────── -->
   <aside class="sidebar">
@@ -393,6 +527,10 @@ createApp({
       <div class="nav-item" :class="{active: page==='system'}" @click="openSystemPage()">
         <span class="nav-icon">🖥</span><span class="nav-label">系统</span>
       </div>
+      <div class="nav-item" :class="{active: page==='ai'}" @click="openAIPage()">
+        <span class="nav-icon">🤖</span><span class="nav-label">AI 控制台</span>
+        <span class="nav-badge" v-if="aiStatus && aiStatus.pending_count > 0">{{aiStatus.pending_count}}</span>
+      </div>
     </nav>
 
     <div class="sidebar-footer">
@@ -400,7 +538,10 @@ createApp({
         <span :class="wsConnected ? 'dot ws' : 'dot ws off'"></span>
         {{ wsConnected ? 'Live' : 'Offline' }}
       </div>
-      <div style="margin-top:4px; color:var(--text-muted)">v1.0.0</div>
+      <div style="margin-top:8px;display:flex;align-items:center;gap:8px">
+        <span style="color:var(--text-muted);font-size:0.75rem">v1.0.0</span>
+        <button class="btn btn-ghost btn-sm" style="margin-left:auto;font-size:0.75rem;padding:2px 8px" @click="doLogout">退出</button>
+      </div>
     </div>
   </aside>
 
@@ -410,7 +551,7 @@ createApp({
     <!-- Top bar -->
     <header class="topbar">
       <div class="topbar-title">
-        {{ {dashboard:'总览', positions:'持仓', orders:'订单', risk:'风控', backtest:'回测', system:'系统控制'}[page] }}
+        {{ {dashboard:'总览', positions:'持仓', orders:'订单', risk:'风控', backtest:'回测', system:'系统控制', ai:'AI 控制台'}[page] }}
       </div>
       <div class="topbar-spacer"></div>
       <div class="node-chip" v-for="n in nodes" :key="n.exchange">
@@ -808,6 +949,109 @@ createApp({
               <span class="log-msg">{{ l.msg }}</span>
             </div>
             <div class="empty" v-if="!logs.length">等待日志...</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ════════════ AI CONSOLE ════════════ -->
+      <div v-show="page==='ai'">
+        <div class="page-header">
+          <div class="page-title">AI 自治控制台</div>
+          <button class="btn btn-ghost btn-sm" style="margin-left:auto" @click="loadAI()">刷新</button>
+        </div>
+
+        <!-- Status cards -->
+        <div class="stats-grid" v-if="aiStatus">
+          <div class="stat-card">
+            <div class="stat-label">AI 引擎</div>
+            <div class="stat-value" :style="{color: aiStatus.enabled ? '#00d4aa' : '#ff4757'}">
+              {{ aiStatus.enabled ? '运行中' : '未启动' }}
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Telegram</div>
+            <div class="stat-value" :style="{color: aiStatus.telegram_active ? '#00d4aa' : '#8892a4'}">
+              {{ aiStatus.telegram_active ? '已连接' : '未配置' }}
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">LLM</div>
+            <div class="stat-value" :style="{color: aiStatus.llm_active ? '#00d4aa' : '#8892a4'}">
+              {{ aiStatus.llm_active ? '已激活' : '规则模式' }}
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">待审批</div>
+            <div class="stat-value" :style="{color: aiStatus.pending_count > 0 ? '#ffa502' : '#8892a4'}">
+              {{ aiStatus.pending_count }}
+            </div>
+          </div>
+        </div>
+        <div class="empty" v-if="!aiStatus">AI 引擎未注册，请先启动 TradingNode</div>
+
+        <!-- Pending actions requiring approval -->
+        <div class="panel" v-if="aiDecisions.filter(d => d.status === 'PENDING').length > 0">
+          <div class="panel-header">⚠️ 待审批操作</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>级别</th><th>类型</th><th>原因</th><th>等待</th><th>操作</th></tr></thead>
+              <tbody>
+                <tr v-for="d in aiDecisions.filter(d => d.status === 'PENDING')" :key="d.action_id">
+                  <td><code style="font-size:0.8em">{{ d.action_id }}</code></td>
+                  <td><span :style="{color: d.tier===3?'#ff4757':d.tier===2?'#ffa502':'#00d4aa',fontWeight:'bold'}">T{{ d.tier }}</span></td>
+                  <td>{{ d.action_type }}</td>
+                  <td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-muted)">{{ d.reasoning }}</td>
+                  <td style="color:var(--text-muted)">{{ d.age_s ? Math.round(d.age_s) + 's' : '-' }}</td>
+                  <td>
+                    <button class="btn btn-sm" style="background:#00d4aa;margin-right:4px" @click="approveAction(d.action_id)">✅ 批准</button>
+                    <button class="btn btn-sm btn-danger" @click="rejectAction(d.action_id)">❌ 拒绝</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- All recent decisions -->
+        <div class="panel" v-if="aiDecisions.length > 0">
+          <div class="panel-header">最近决策 ({{ aiDecisions.length }})</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>级别</th><th>类型</th><th>状态</th><th>原因</th></tr></thead>
+              <tbody>
+                <tr v-for="d in aiDecisions" :key="d.action_id">
+                  <td><code style="font-size:0.8em">{{ d.action_id }}</code></td>
+                  <td>T{{ d.tier }}</td>
+                  <td>{{ d.action_type }}</td>
+                  <td :style="{color: d.status==='EXECUTED'?'#00d4aa':d.status==='PENDING'?'#ffa502':'#8892a4'}">{{ d.status }}</td>
+                  <td style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-muted);font-size:0.85em">{{ d.reasoning }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Audit log -->
+        <div class="panel">
+          <div class="panel-header">审计日志（最近 20 条）</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>时间</th><th>事件</th><th>摘要</th></tr></thead>
+              <tbody>
+                <tr v-for="(entry, idx) in aiAuditLog" :key="idx">
+                  <td style="color:var(--text-muted);white-space:nowrap;font-size:0.85em">
+                    {{ entry.ts ? new Date(entry.ts * 1000).toLocaleTimeString() : '-' }}
+                  </td>
+                  <td>{{ entry.event_type }}</td>
+                  <td style="color:var(--text-muted);font-size:0.8em;max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                    {{ JSON.stringify(entry.data || {}).substring(0, 120) }}
+                  </td>
+                </tr>
+                <tr v-if="!aiAuditLog.length">
+                  <td colspan="3" class="empty">暂无审计记录</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </div>

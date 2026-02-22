@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone, timedelta
 from enum import Enum
 from typing import Any, Optional
 
@@ -86,10 +87,12 @@ class TradingNode:
         self._execution_engine = None
         self._connection_manager = None
         self._command_handler = None
+        self._md_adapter = None       # OKX/live market data adapter
 
         # Background threads
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._cmd_thread: Optional[threading.Thread] = None
+        self._daily_reset_thread: Optional[threading.Thread] = None
         self._running = False
 
     # ---- Public API -------------------------------------------------------
@@ -227,12 +230,38 @@ class TradingNode:
             cache=self._cache,
         )
 
-        # Executor (paper by default; live would use ExchangeExecutor)
-        executor = PaperExecutor(
-            clock=self._clock,
-            bus=self._bus,
-            cache=self._cache,
-        )
+        # Executor: OKX live executor in live mode, paper otherwise
+        if self._mode == "live" and self._exchange in ("okx", "OKX"):
+            from ztrade.execution.adapters.okx_executor import OKXExecutor
+            executor = OKXExecutor(
+                api_key=self._config.get("okx_api_key", ""),
+                api_secret=self._config.get("okx_api_secret", ""),
+                passphrase=self._config.get("okx_passphrase", ""),
+                demo=self._config.get("okx_demo", False),
+            )
+            logger.info("[Stage 4] Using OKXExecutor (live mode)")
+        else:
+            executor = PaperExecutor(
+                clock=self._clock,
+                bus=self._bus,
+                cache=self._cache,
+            )
+            logger.info("[Stage 4] Using PaperExecutor (%s mode)", self._mode)
+
+        # Market data adapter: OKX live WS in live mode
+        self._md_adapter = None
+        if self._mode == "live" and self._exchange in ("okx", "OKX"):
+            symbols = self._config.get("symbols", [])
+            if symbols:
+                from ztrade.data.adapters.okx_md import OKXMarketDataAdapter
+                self._md_adapter = OKXMarketDataAdapter(
+                    symbols=symbols,
+                    data_engine=self._data_engine,
+                    demo=self._config.get("okx_demo", False),
+                    on_degraded=self._on_degraded,
+                )
+                self._md_adapter.start()
+                logger.info("[Stage 4] OKXMarketDataAdapter started for %s", symbols)
 
         order_processor = OrderProcessor(cache=self._cache, bus=self._bus)
         self._execution_engine = ExecutionEngine(
@@ -250,6 +279,22 @@ class TradingNode:
         )
         self._register_commands()
 
+        # AI autonomy layer (optional — degrades gracefully without config)
+        self._ai_autonomy = None
+        try:
+            from ztrade.ai.autonomy_engine import AIAutonomyEngine
+            self._ai_autonomy = AIAutonomyEngine(
+                clock=self._clock,
+                bus=self._bus,
+                cache=self._cache,
+                risk_engine=self._risk_engine,
+                signal_engine=self._signal_engine,
+                command_handler=self._command_handler,
+                config=self._config,
+            )
+        except Exception:
+            logger.warning("AIAutonomyEngine failed to initialise — AI layer disabled", exc_info=True)
+
         logger.info("[Stage 4] All engines initialised")
 
     def _stage5_ready(self) -> None:
@@ -259,6 +304,7 @@ class TradingNode:
         self._running = True
         self._start_heartbeat_thread()
         self._start_cmd_thread()
+        self._start_daily_reset_thread()
 
         event = SystemReadyEvent(
             exchange=self._exchange,
@@ -343,18 +389,55 @@ class TradingNode:
                 logger.error("Command loop error", exc_info=True)
                 time.sleep(1)
 
+    def _start_daily_reset_thread(self) -> None:
+        self._daily_reset_thread = threading.Thread(
+            target=self._daily_reset_loop,
+            name=f"daily-reset-{self._exchange}",
+            daemon=True,
+        )
+        self._daily_reset_thread.start()
+
+    def _daily_reset_loop(self) -> None:
+        """Sleep until next UTC midnight, then call risk_engine.reset_daily_state()."""
+        while self._running:
+            now = datetime.now(timezone.utc)
+            tomorrow = (now + timedelta(days=1)).replace(
+                hour=0, minute=0, second=5, microsecond=0
+            )
+            sleep_s = (tomorrow - now).total_seconds()
+            # Wake up every 60 s to respect _running flag
+            slept = 0.0
+            while slept < sleep_s and self._running:
+                chunk = min(60.0, sleep_s - slept)
+                time.sleep(chunk)
+                slept += chunk
+            if not self._running:
+                break
+            if datetime.now(timezone.utc).hour == 0:
+                if self._risk_engine is not None:
+                    try:
+                        self._risk_engine.reset_daily_state()
+                        logger.info(
+                            "TradingNode[%s] daily risk state reset (UTC midnight)",
+                            self._exchange,
+                        )
+                    except Exception:
+                        logger.warning("Daily risk reset failed", exc_info=True)
+
     # ---- Shutdown helpers -------------------------------------------------
 
     def _stop_threads(self, deadline: float) -> None:
         self._running = False
-        for t in (self._cmd_thread, self._heartbeat_thread):
+        for t in (self._cmd_thread, self._heartbeat_thread, self._daily_reset_thread):
             if t and t.is_alive():
                 remaining = max(0.0, deadline - time.monotonic())
                 t.join(timeout=min(remaining, 3.0))
 
     def _stop_engines(self, deadline: float) -> None:
-        # Stop in reverse init order
+        # Stop in reverse init order (AI layer first, then trading engines)
         for engine_name, engine in [
+            ("ai_autonomy", self._ai_autonomy),
+            ("md_adapter", self._md_adapter),
             ("execution_engine", self._execution_engine),
             ("signal_engine", self._signal_engine),
             ("risk_engine", self._risk_engine),

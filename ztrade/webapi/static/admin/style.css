@@ -434,6 +434,24 @@ select option { background: var(--bg-card); }
 .modal-msg   { font-size: 13px; color: var(--text-secondary); margin-bottom: 20px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
+/* ── Login Screen ────────────────────────────────────────────────────── */
+.login-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-base);
+}
+.login-box {
+  background: var(--bg-card);
+  border: 1px solid var(--border-light);
+  border-radius: 12px;
+  padding: 40px 36px;
+  width: 360px;
+  box-shadow: 0 8px 32px rgba(0,0,0,.5);
+}
+.login-logo { text-align: center; }
+
 /* ── Responsive ──────────────────────────────────────────────────────── */
 
 @media (max-width: 900px) {

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 
+from ztrade.webapi.auth import verify_webhook_signature
 from ztrade.webapi import deps
 from ztrade.webapi.schemas import WebhookResponse, WebhookSignal
 
@@ -14,7 +16,7 @@ router = APIRouter(prefix="/webhook", tags=["webhook"])
 
 
 @router.post("/tradingview", response_model=WebhookResponse)
-async def tradingview_webhook(signal: WebhookSignal):
+async def tradingview_webhook(signal: WebhookSignal, request: Request):
     """Receive TradingView alert and route to the appropriate trading node.
 
     TradingView alert message format (JSON):
@@ -27,6 +29,13 @@ async def tradingview_webhook(signal: WebhookSignal):
         "stop_loss": 41000
       }
     """
+    webhook_secret = os.environ.get("ZTRADE_WEBHOOK_SECRET", "")
+    if webhook_secret:
+        sig = request.headers.get("X-Webhook-Signature", "")
+        body = await request.body()
+        if not verify_webhook_signature(body, sig, webhook_secret):
+            raise HTTPException(status_code=403, detail="Invalid webhook signature")
+
     logger.info(
         "Webhook: %s %s on %s via %s",
         signal.action, signal.instrument_id, signal.exchange, signal.strategy,

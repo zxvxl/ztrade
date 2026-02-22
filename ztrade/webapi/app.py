@@ -22,12 +22,13 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from ztrade.webapi.routes import nodes, positions, orders, risk, backtest, webhook, ws
+from ztrade.webapi.auth import verify_api_key
+from ztrade.webapi.routes import nodes, positions, orders, risk, backtest, webhook, ws, ai
 
 logger = logging.getLogger(__name__)
 
@@ -59,12 +60,14 @@ app.add_middleware(
 
 # API routes
 _API_PREFIX = "/api/v1"
-app.include_router(nodes.router,     prefix=_API_PREFIX)
-app.include_router(positions.router, prefix=_API_PREFIX)
-app.include_router(orders.router,    prefix=_API_PREFIX)
-app.include_router(risk.router,      prefix=_API_PREFIX)
-app.include_router(backtest.router,  prefix=_API_PREFIX)
+_auth_deps = [Depends(verify_api_key)]
+app.include_router(nodes.router,     prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(positions.router, prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(orders.router,    prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(risk.router,      prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(backtest.router,  prefix=_API_PREFIX, dependencies=_auth_deps)
 app.include_router(webhook.router,   prefix=_API_PREFIX)
+app.include_router(ai.router,        prefix=_API_PREFIX, dependencies=_auth_deps)
 app.include_router(ws.router)         # WebSocket at /ws
 
 

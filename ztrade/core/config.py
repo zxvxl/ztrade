@@ -1,0 +1,93 @@
+"""TradingConfig — Pydantic model for Z-Trade node configuration."""
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+from pydantic import BaseModel, field_validator
+
+
+class TradingConfig(BaseModel):
+    # ── Core ──────────────────────────────────────────────────────────────────
+    exchange: str = "okx"
+    mode: str = "paper"
+    log_level: str = "INFO"
+    symbols: list[str] = []
+
+    # ── Infrastructure ────────────────────────────────────────────────────────
+    redis_url: Optional[str] = None
+    audit_log: str = "logs/ai_audit.jsonl"
+
+    # ── WebAPI ────────────────────────────────────────────────────────────────
+    api_key: Optional[str] = None          # ZTRADE_API_KEY — admin UI auth
+    webhook_secret: Optional[str] = None   # ZTRADE_WEBHOOK_SECRET
+
+    # ── OKX credentials ───────────────────────────────────────────────────────
+    okx_api_key: Optional[str] = None
+    okx_api_secret: Optional[str] = None
+    okx_passphrase: Optional[str] = None
+    okx_demo: bool = False                 # True → paper-trading sandbox
+
+    # ── AI layer ──────────────────────────────────────────────────────────────
+    anthropic_api_key: Optional[str] = None
+    telegram_token: Optional[str] = None
+    telegram_chat_id: Optional[str] = None
+
+    # ── Validators ────────────────────────────────────────────────────────────
+
+    @field_validator("mode")
+    @classmethod
+    def validate_mode(cls, v: str) -> str:
+        if v not in ("paper", "live"):
+            raise ValueError(f"mode must be 'paper' or 'live', got {v!r}")
+        return v
+
+    @field_validator("exchange")
+    @classmethod
+    def validate_exchange(cls, v: str) -> str:
+        supported = {"okx", "binance", "bybit"}
+        if v.lower() not in supported:
+            raise ValueError(f"exchange must be one of {supported}, got {v!r}")
+        return v.lower()
+
+    # ── Constructors ──────────────────────────────────────────────────────────
+
+    @classmethod
+    def from_yaml(cls, path: str) -> "TradingConfig":
+        """Load config from a YAML file."""
+        import yaml  # pyyaml
+        with open(path) as f:
+            data = yaml.safe_load(f)
+        return cls(**(data or {}))
+
+    @classmethod
+    def from_env(cls) -> "TradingConfig":
+        """Load config from environment variables."""
+        return cls(
+            exchange=os.getenv("ZTRADE_EXCHANGE", "okx"),
+            mode=os.getenv("ZTRADE_MODE", "paper"),
+            redis_url=os.getenv("REDIS_URL"),
+            api_key=os.getenv("ZTRADE_API_KEY"),
+            webhook_secret=os.getenv("ZTRADE_WEBHOOK_SECRET"),
+            okx_api_key=os.getenv("OKX_API_KEY"),
+            okx_api_secret=os.getenv("OKX_API_SECRET"),
+            okx_passphrase=os.getenv("OKX_PASSPHRASE"),
+            okx_demo=os.getenv("OKX_DEMO", "false").lower() == "true",
+            anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),
+            telegram_token=os.getenv("TELEGRAM_TOKEN"),
+            telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID"),
+        )
+
+    def to_node_config(self) -> dict:
+        """Convert to the dict format expected by TradingNode(config=...)."""
+        return {
+            "symbols":        self.symbols,
+            "okx_api_key":    self.okx_api_key,
+            "okx_api_secret": self.okx_api_secret,
+            "okx_passphrase": self.okx_passphrase,
+            "okx_demo":       self.okx_demo,
+            "anthropic_api_key":  self.anthropic_api_key,
+            "telegram_token":     self.telegram_token,
+            "telegram_chat_id":   self.telegram_chat_id,
+            "audit_log":          self.audit_log,
+        }
