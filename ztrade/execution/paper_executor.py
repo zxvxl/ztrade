@@ -9,8 +9,9 @@ In Paper mode, orders go through the same lifecycle as Live:
 Fills are simulated at the close price of the next closed candle.
 Stop/Market orders fill immediately at the current best price.
 
-The PaperExecutor publishes synthetic OrderAccepted and OrderFilled
-events onto the MessageBus — ExecutionEngine handles them normally.
+The PaperExecutor calls OrderProcessor.process() directly for all
+order events, making OrderProcessor the single publisher for
+events.order.* topics.
 """
 
 from __future__ import annotations
@@ -18,12 +19,15 @@ from __future__ import annotations
 import logging
 import uuid
 from decimal import Decimal
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from ztrade.core.entities.order import Order, OrderStatus
 from ztrade.core.events.order import OrderAccepted, OrderFilled, OrderSubmitted
-from ztrade.core.interfaces import IClock, IExecutor, IMessageBus
+from ztrade.core.interfaces import IClock, IExecutor
 from ztrade.infra.cache import Cache
+
+if TYPE_CHECKING:
+    from ztrade.execution.order_processor import OrderProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -37,34 +41,45 @@ class PaperExecutor(IExecutor):
     submit_order() → immediately emits OrderSubmitted + OrderAccepted.
     Fills are deferred until on_candle() is called with a closed bar.
 
+    All order events are sent directly to OrderProcessor.process(),
+    making OrderProcessor the single publisher for events.order.* topics.
+
     Args:
         clock:   IClock instance.
-        bus:     IMessageBus instance.
         cache:   Cache instance (for reading last prices).
         slippage_pct: Simulated taker slippage (default 0.05%).
+        connection_manager: Optional connection health tracker.
     """
 
     def __init__(
         self,
         clock: IClock,
-        bus: IMessageBus,
         cache: Cache,
         slippage_pct: Decimal = _FILL_SLIPPAGE_PCT,
+        connection_manager: Optional[Any] = None,
     ) -> None:
         self._clock = clock
-        self._bus = bus
         self._cache = cache
         self._slippage = slippage_pct
+        self._cm = connection_manager
+        self._processor: Optional[OrderProcessor] = None
+        if self._cm:
+            self._cm.on_private_ws_connected()
         # Pending orders waiting for next candle to fill
         self._pending: dict[str, Order] = {}  # client_order_id -> order
+
+    def set_processor(self, processor: OrderProcessor) -> None:
+        """Inject OrderProcessor reference (called by ExecutionEngine)."""
+        self._processor = processor
 
     # ---- IExecutor interface -----------------------------------------------
 
     def submit_order(self, order: Order) -> None:
         """Simulate order submission — immediately accepted."""
+        assert self._processor is not None, "OrderProcessor not set. Call set_processor() first."
         ts = self._clock.timestamp_ms()
 
-        # Emit OrderSubmitted
+        # Process OrderSubmitted through OrderProcessor
         submitted = OrderSubmitted(
             event_id=str(uuid.uuid4()),
             client_order_id=order.client_order_id,
@@ -73,9 +88,9 @@ class PaperExecutor(IExecutor):
             ts_event=ts,
             ts_init=ts,
         )
-        self._bus.publish(f"events.order.{order.strategy_id}", submitted)
+        self._processor.process(submitted)
 
-        # Emit OrderAccepted with synthetic venue_order_id
+        # Process OrderAccepted with synthetic venue_order_id
         venue_id = f"PAPER-{uuid.uuid4().hex[:8].upper()}"
         accepted = OrderAccepted(
             event_id=str(uuid.uuid4()),
@@ -86,7 +101,7 @@ class PaperExecutor(IExecutor):
             ts_init=ts,
             venue_order_id=venue_id,
         )
-        self._bus.publish(f"events.order.{order.strategy_id}", accepted)
+        self._processor.process(accepted)
 
         # MARKET orders fill immediately at current last price
         if order.order_type == "MARKET":
@@ -183,7 +198,7 @@ class PaperExecutor(IExecutor):
             commission=commission,
             position_id="",
         )
-        self._bus.publish(f"events.order.{order.strategy_id}", filled)
+        self._processor.process(filled)
         logger.debug(
             "PaperExecutor: filled %s at %s (qty=%s)",
             order.client_order_id, fill_px, order.quantity,

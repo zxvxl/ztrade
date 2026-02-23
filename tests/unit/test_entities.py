@@ -48,6 +48,8 @@ def _init_event(
     )
 
 
+_fill_counter = 0
+
 def _fill_event(
     client_order_id: str = "C001",
     last_qty: Decimal = Decimal("1"),
@@ -55,14 +57,16 @@ def _fill_event(
     order_side: str = "BUY",
     commission: Decimal = Decimal("0"),
 ) -> OrderFilled:
+    global _fill_counter
+    _fill_counter += 1
     return OrderFilled(
-        event_id="e_fill",
+        event_id=f"e_fill_{_fill_counter}",
         client_order_id=client_order_id,
         instrument_id="BTCUSDT",
         strategy_id="strat1",
         ts_event=2_000,
         ts_init=2_000,
-        trade_id="T1",
+        trade_id=f"T{_fill_counter}",
         order_side=order_side,
         last_qty=last_qty,
         last_px=last_px,

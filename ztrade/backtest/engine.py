@@ -111,7 +111,6 @@ class BacktestEngine:
         # -- Backtest executor (drives fills from SimulatedMatching) --------
         self._executor = BacktestExecutor(
             clock=self._clock,
-            bus=self._bus,
             cache=self._cache,
             fill_model=config.fill_model or SlippageFillModel(),
             fee_model=config.fee_model or MakerTakerFeeModel(),
@@ -119,6 +118,7 @@ class BacktestEngine:
 
         # -- Shared engines (identical to Live mode) ------------------------
         self._processor = OrderProcessor(cache=self._cache, bus=self._bus)
+        self._executor.set_processor(self._processor)
         self._exec_engine = ExecutionEngine(
             clock=self._clock,
             bus=self._bus,
@@ -235,30 +235,32 @@ class BacktestEngine:
             self._result.rejected_signals += 1
 
     def _build_trade_records(self) -> None:
-        """Convert closed position fills into TradeRecord list."""
-        # Access fills from OrderProcessor's closed orders
-        for coid, order in self._processor.get_all_orders().items():
-            if not order.is_closed:
+        """Convert closed positions into TradeRecord list.
+
+        Each closed Position has an opening fill and a closing fill.
+        We extract entry/exit price directly from the position's fills.
+        """
+        for pos in self._portfolio.get_closed_positions():
+            if not pos.fills:
                 continue
-            fills = [e for e in order.events if type(e).__name__ == "OrderFilled"]
-            if len(fills) >= 2:
-                # Simplified: treat first fill as entry, last as exit
-                entry = fills[0]
-                exit_ = fills[-1]
-                side = "LONG" if entry.order_side == "BUY" else "SHORT"
-                commission = sum(f.commission for f in fills)
-                record = TradeRecord(
-                    instrument_id=order.instrument_id,
-                    strategy_id=order.strategy_id,
-                    side=side,
-                    entry_price=entry.last_px,
-                    exit_price=exit_.last_px,
-                    quantity=entry.last_qty,
-                    commission=commission,
-                    entry_ts=entry.ts_event,
-                    exit_ts=exit_.ts_event,
-                )
-                self._result.trades.append(record)
+            entry_fill = pos.fills[0]
+            exit_fill = pos.fills[-1]
+            side = "LONG" if pos.side.value == "LONG" else "SHORT"
+            commission = sum(
+                getattr(f, "commission", Decimal(0)) for f in pos.fills
+            )
+            record = TradeRecord(
+                instrument_id=pos.instrument_id,
+                strategy_id=pos.strategy_id,
+                side=side,
+                entry_price=entry_fill.last_px,
+                exit_price=exit_fill.last_px,
+                quantity=entry_fill.last_qty,
+                commission=commission,
+                entry_ts=entry_fill.ts_event,
+                exit_ts=exit_fill.ts_event,
+            )
+            self._result.trades.append(record)
 
 
 def _ms_to_str(ts_ms: int) -> str:

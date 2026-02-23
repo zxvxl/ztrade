@@ -5,16 +5,8 @@ Ref: ADR-018 §10 (Candle Data Lifecycle)
 
 from dataclasses import dataclass
 from decimal import Decimal
-from enum import Enum
 
-
-class Interval(Enum):
-    M1 = "1m"
-    M5 = "5m"
-    M15 = "15m"
-    H1 = "1h"
-    H4 = "4h"
-    D1 = "1d"
+from ztrade.core.events.market import Interval
 
 
 @dataclass(frozen=True)

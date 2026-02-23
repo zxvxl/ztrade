@@ -5,17 +5,15 @@ Reference: SYSTEM_ARCHITECTURE_v7.md §7.5 (ExecutionEngine)
 
 Responsibilities:
 1. Subscribe to RiskDecisionEvent; on APPROVED → create and submit order.
-2. Subscribe to order events from exchange/paper executor → apply via OrderProcessor.
+2. Track orders via OrderProcessor (which is the single publisher for order events).
 3. Enforce client_order_id idempotency (reject duplicate init events).
-4. Publish order status changes via OrderProcessor → MessageBus.
 
 Flow:
   RiskDecisionEvent(APPROVED)
     └─ create OrderInitialized
     └─ OrderProcessor.process(init) → Order registered
     └─ IExecutor.submit_order(order)
-    └─ IExecutor emits OrderSubmitted / OrderAccepted / OrderFilled
-    └─ ExecutionEngine._on_order_event() → OrderProcessor.process(event)
+    └─ Executor calls OrderProcessor.process() directly for all subsequent events
 """
 
 from __future__ import annotations
@@ -72,15 +70,12 @@ class ExecutionEngine:
         self._processor = processor or OrderProcessor(cache=cache, bus=bus)
         self._leverage = default_leverage
 
+        # Wire executor to OrderProcessor (for direct event processing)
+        if hasattr(executor, 'set_processor'):
+            executor.set_processor(self._processor)
+
         # Subscribe to risk decisions (approved signals become orders)
         self._bus.subscribe("events.risk_decision.*", self._on_risk_decision)
-
-        # Subscribe to all order events from exchange/executor
-        for event_type in (
-            "OrderSubmitted", "OrderAccepted", "OrderRejected",
-            "OrderFilled", "OrderCanceled", "OrderExpired",
-        ):
-            self._bus.subscribe(f"events.order_raw.{event_type}", self._on_order_event)
 
         logger.info("ExecutionEngine initialized")
 
@@ -175,18 +170,3 @@ class ExecutionEngine:
         )
         self._executor.submit_order(order)
 
-    def _on_order_event(self, event) -> None:
-        """Apply raw exchange/executor events to the order state machine."""
-        # Events arrive as the specific subtype; OrderProcessor handles routing
-        # Skip OrderInitialized (those are created here, already processed)
-        if isinstance(event, OrderInitialized):
-            return
-        try:
-            self._processor.process(event)
-        except Exception:
-            logger.error(
-                "Failed to process order event %s for %s",
-                type(event).__name__,
-                getattr(event, "client_order_id", "?"),
-                exc_info=True,
-            )

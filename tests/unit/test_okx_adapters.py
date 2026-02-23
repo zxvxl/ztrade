@@ -59,12 +59,14 @@ class TestOKXMarketDataAdapter:
         adapter._on_message(None, _candle_msg(closed=True))
         engine.on_raw_candle.assert_called_once()
 
-    def test_open_candle_skipped(self):
-        """confirm='0' → on_raw_candle NOT called."""
+    def test_open_candle_dispatched_through(self):
+        """confirm='0' → on_raw_candle IS called (DataEngine filters open candles)."""
         engine = MagicMock()
         adapter = OKXMarketDataAdapter(["BTC-USDT"], engine)
         adapter._on_message(None, _candle_msg(closed=False))
-        engine.on_raw_candle.assert_not_called()
+        engine.on_raw_candle.assert_called_once()
+        candle = engine.on_raw_candle.call_args[0][0]
+        assert candle.is_closed is False
 
     def test_candle_fields_correct(self):
         """Verify CandleEvent fields are mapped from OKX row."""
@@ -86,14 +88,13 @@ class TestOKXMarketDataAdapter:
         adapter._on_message(None, msg)
         engine.on_raw_candle.assert_not_called()
 
-    def test_on_error_calls_degraded(self):
-        """WS error triggers the degraded callback."""
+    def test_on_error_calls_connection_manager(self):
+        """WS error triggers connection_manager.on_market_ws_disconnected()."""
         engine = MagicMock()
-        cb = MagicMock()
-        adapter = OKXMarketDataAdapter(["BTC-USDT"], engine, on_degraded=cb)
+        cm = MagicMock()
+        adapter = OKXMarketDataAdapter(["BTC-USDT"], engine, connection_manager=cm)
         adapter._on_error(None, Exception("timeout"))
-        cb.assert_called_once()
-        assert "OKX WS error" in cb.call_args[0][0]
+        cm.on_market_ws_disconnected.assert_called_once()
 
     def test_stop_sets_running_false(self):
         engine = MagicMock()

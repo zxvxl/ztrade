@@ -27,6 +27,7 @@ class Position:
         self._instrument_id: str = instrument_id
         self._strategy_id: str = strategy_id
         self._fills: list = []
+        self._seen_fill_ids: set[str] = set()  # idempotency guard
         self._quantity: Decimal = Decimal(0)
         self._avg_entry_price: Decimal = Decimal(0)
         self._total_cost: Decimal = Decimal(0)
@@ -42,7 +43,15 @@ class Position:
     # -- apply -----------------------------------------------------------------
 
     def apply(self, fill) -> None:  # fill: OrderFilled
-        """Apply a fill event to update position state."""
+        """Apply a fill event to update position state.
+
+        Idempotent: duplicate fills (same event_id) are silently ignored.
+        """
+        fill_id = getattr(fill, 'event_id', None)
+        if fill_id is not None:
+            if fill_id in self._seen_fill_ids:
+                return  # already applied
+            self._seen_fill_ids.add(fill_id)
         self._fills.append(fill)
         is_same_direction = (
             (self._side == PositionSide.LONG and fill.order_side == "BUY")

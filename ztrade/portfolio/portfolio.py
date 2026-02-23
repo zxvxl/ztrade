@@ -50,6 +50,8 @@ class Portfolio:
 
         # position_key → Position  (key = f"{strategy_id}:{instrument_id}")
         self._positions: dict[str, Position] = {}
+        # Track closed positions for trade records / auditing
+        self._closed_positions: list[Position] = []
 
         # Subscribe to all order events
         self._bus.subscribe("events.order.*", self._on_order_event)
@@ -67,6 +69,10 @@ class Portfolio:
 
     def get_all_positions(self) -> dict[str, Position]:
         return dict(self._positions)
+
+    def get_closed_positions(self) -> list[Position]:
+        """Return all positions that have been closed during this session."""
+        return list(self._closed_positions)
 
     def get_unrealized_pnl(self, strategy_id: str, instrument_id: str) -> Decimal:
         """Calculate unrealized PnL for a position using latest candle close."""
@@ -149,7 +155,8 @@ class Portfolio:
                     closing_fill=fill,
                 )
                 self._bus.publish(f"events.position.{fill.strategy_id}", event)
-                # Remove from active positions but keep in cache for history
+                # Remove from active positions but keep in closed list
+                self._closed_positions.append(existing)
                 del self._positions[key]
                 self._recalculate_used_margin()
                 logger.info(

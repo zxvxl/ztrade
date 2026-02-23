@@ -59,7 +59,7 @@ def _setup_pipeline():
     data_engine = DataEngine(clock=clock, bus=bus, cache=cache)
     signal_engine = SignalEngine(clock=clock, bus=bus, cache=cache)
     risk_engine = RiskEngine(clock=clock, bus=bus, cache=cache)
-    paper_executor = PaperExecutor(clock=clock, bus=bus, cache=cache)
+    paper_executor = PaperExecutor(clock=clock, cache=cache)
     exec_engine = ExecutionEngine(
         clock=clock, bus=bus, cache=cache, executor=paper_executor
     )
@@ -156,6 +156,8 @@ class TestSignalFlow:
             ts_init=ts,
         )
         order = Order(ev)
+        # Register the order with the processor first
+        ctx["exec_engine"]._processor.process(ev)
         ctx["paper_executor"].submit_order(order)
         assert len(ctx["paper_executor"]._pending) == 1
 

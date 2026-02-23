@@ -8,9 +8,9 @@ SimulatedMatching checks whether a candle triggers a pending order:
     BUY stop:   candle.high >= stop_price  (covering short)
     SELL stop:  candle.low  <= stop_price  (protecting long)
 
-BacktestExecutor implements IExecutor and drives fills through the
-MessageBus the same way PaperExecutor does, so ExecutionEngine/Portfolio
-process fills identically in Backtest and Live modes.
+BacktestExecutor implements IExecutor and calls OrderProcessor.process()
+directly for all order events, making OrderProcessor the single
+publisher for events.order.* topics.
 
 Reference: ADR-007, SYSTEM_ARCHITECTURE_v7.md §13
 """
@@ -20,16 +20,19 @@ from __future__ import annotations
 import logging
 import uuid
 from decimal import Decimal
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from ztrade.core.entities.order import Order, OrderStatus
 from ztrade.core.events.market import CandleEvent
 from ztrade.core.events.order import OrderAccepted, OrderFilled, OrderSubmitted
-from ztrade.core.interfaces import IClock, IExecutor, IMessageBus
+from ztrade.core.interfaces import IClock, IExecutor
 from ztrade.infra.cache import Cache
 
 from .fee_model import BaseFeeModel, MakerTakerFeeModel
 from .fill_model import BaseFillModel, SlippageFillModel
+
+if TYPE_CHECKING:
+    from ztrade.execution.order_processor import OrderProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -76,9 +79,11 @@ class BacktestExecutor(IExecutor):
     Orders are filled when SimulatedMatching determines they should trigger
     on the current candle.  Call on_candle() once per closed bar.
 
+    All order events are sent directly to OrderProcessor.process(),
+    making OrderProcessor the single publisher for events.order.* topics.
+
     Args:
         clock:      IClock (SimulatedClock in backtest).
-        bus:        IMessageBus (BacktestMessageBus).
         cache:      Cache instance.
         fill_model: Strategy for determining fill price.
         fee_model:  Strategy for calculating commission.
@@ -87,26 +92,30 @@ class BacktestExecutor(IExecutor):
     def __init__(
         self,
         clock: IClock,
-        bus: IMessageBus,
         cache: Cache,
         fill_model: Optional[BaseFillModel] = None,
         fee_model: Optional[BaseFeeModel] = None,
     ) -> None:
         self._clock = clock
-        self._bus = bus
         self._cache = cache
         self._matching = SimulatedMatching()
         self._fill_model = fill_model or SlippageFillModel()
         self._fee_model = fee_model or MakerTakerFeeModel()
+        self._processor: Optional[OrderProcessor] = None
         # pending: client_order_id → Order
         self._pending: dict[str, Order] = {}
+
+    def set_processor(self, processor: OrderProcessor) -> None:
+        """Inject OrderProcessor reference (called by BacktestEngine/ExecutionEngine)."""
+        self._processor = processor
 
     # ---- IExecutor interface -----------------------------------------------
 
     def submit_order(self, order: Order) -> None:
+        assert self._processor is not None, "OrderProcessor not set. Call set_processor() first."
         ts = self._clock.timestamp_ms()
 
-        # Immediately acknowledge: Submitted → Accepted
+        # Process Submitted → Accepted through OrderProcessor
         submitted = OrderSubmitted(
             event_id=str(uuid.uuid4()),
             client_order_id=order.client_order_id,
@@ -115,7 +124,7 @@ class BacktestExecutor(IExecutor):
             ts_event=ts,
             ts_init=ts,
         )
-        self._bus.publish(f"events.order.{order.strategy_id}", submitted)
+        self._processor.process(submitted)
 
         venue_id = f"BT-{uuid.uuid4().hex[:8].upper()}"
         accepted = OrderAccepted(
@@ -127,7 +136,7 @@ class BacktestExecutor(IExecutor):
             ts_init=ts,
             venue_order_id=venue_id,
         )
-        self._bus.publish(f"events.order.{order.strategy_id}", accepted)
+        self._processor.process(accepted)
 
         # MARKET orders fill immediately on the current candle open
         if order.order_type == "MARKET":
@@ -178,7 +187,7 @@ class BacktestExecutor(IExecutor):
             commission=commission,
             position_id="",
         )
-        self._bus.publish(f"events.order.{order.strategy_id}", filled)
+        self._processor.process(filled)
         logger.debug(
             "Backtest fill: %s %s qty=%s @%s fee=%s",
             order.side, order.instrument_id, order.quantity, fill_px, commission,

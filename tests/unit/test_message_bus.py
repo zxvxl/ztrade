@@ -63,20 +63,16 @@ class TestBacktestMessageBus:
         bus.send("commands.order.strat1", "cmd_x")
         assert received == ["cmd_x"]
 
-    def test_handler_failure_does_not_block_others(self):
+    def test_handler_failure_raises(self):
+        """Handler exceptions now propagate to the publisher."""
         bus = BacktestMessageBus()
-        results = []
 
         def bad_handler(e):
             raise RuntimeError("boom")
 
-        def good_handler(e):
-            results.append(e)
-
         bus.subscribe("topic", bad_handler)
-        bus.subscribe("topic", good_handler)
-        bus.publish("topic", "event")
-        assert results == ["event"]  # good handler still ran
+        with pytest.raises(RuntimeError, match="boom"):
+            bus.publish("topic", "event")
 
     def test_duplicate_subscribe_ignored(self):
         bus = BacktestMessageBus()

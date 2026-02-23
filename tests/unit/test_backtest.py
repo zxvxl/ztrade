@@ -347,6 +347,7 @@ class TestBacktestExecutor:
     def _make_executor(self):
         from datetime import datetime, timezone
         from ztrade.backtest.simulated_matching import BacktestExecutor
+        from ztrade.execution.order_processor import OrderProcessor
         from ztrade.infra.cache import Cache
         from ztrade.infra.clock import SimulatedClock
         from ztrade.infra.message_bus import BacktestMessageBus
@@ -356,11 +357,21 @@ class TestBacktestExecutor:
         cache = Cache("binance")
         events = []
         bus.subscribe("events.order.strat1", lambda e: events.append(e))
-        executor = BacktestExecutor(clock=clock, bus=bus, cache=cache)
-        return executor, events
+        executor = BacktestExecutor(clock=clock, cache=cache)
+        processor = OrderProcessor(cache=cache, bus=bus)
+        executor.set_processor(processor)
+        return executor, events, processor
+
+    def _register_order(self, processor, order):
+        """Register an order with the OrderProcessor so it can process subsequent events."""
+        # OrderProcessor needs the OrderInitialized event to create the order entry
+        # We can get the init event from the order's events list
+        init_event = order.events[0]  # First event is always OrderInitialized
+        processor.process(init_event)
 
     def test_market_order_fills_on_submit(self):
         from ztrade.core.events.order import OrderFilled
+        from ztrade.execution.order_processor import OrderProcessor
         from ztrade.infra.cache import Cache
         from ztrade.infra.clock import SimulatedClock
         from ztrade.infra.message_bus import BacktestMessageBus
@@ -374,17 +385,21 @@ class TestBacktestExecutor:
         cache.add_candle("BTCUSDT", "1m", _candle(open_="50000"))
         events = []
         bus.subscribe("events.order.strat1", lambda e: events.append(e))
-        executor = BacktestExecutor(clock=clock, bus=bus, cache=cache)
+        executor = BacktestExecutor(clock=clock, cache=cache)
+        processor = OrderProcessor(cache=cache, bus=bus)
+        executor.set_processor(processor)
 
         order = _market_order("BUY")
+        self._register_order(processor, order)
         executor.submit_order(order)
         fills = [e for e in events if isinstance(e, OrderFilled)]
         assert len(fills) == 1
 
     def test_limit_order_fills_on_candle(self):
         from ztrade.core.events.order import OrderFilled
-        executor, events = self._make_executor()
+        executor, events, processor = self._make_executor()
         order = _limit_order("BUY", "50000")
+        self._register_order(processor, order)
         executor.submit_order(order)
         assert executor.pending_count == 1
 
@@ -396,8 +411,9 @@ class TestBacktestExecutor:
 
     def test_limit_order_does_not_fill_when_not_crossed(self):
         from ztrade.core.events.order import OrderFilled
-        executor, events = self._make_executor()
+        executor, events, processor = self._make_executor()
         order = _limit_order("BUY", "48000")  # limit below candle low
+        self._register_order(processor, order)
         executor.submit_order(order)
         executor.on_candle(_candle())  # low=49000, limit=48000 → no fill
         fills = [e for e in events if isinstance(e, OrderFilled)]
@@ -405,8 +421,9 @@ class TestBacktestExecutor:
         assert executor.pending_count == 1
 
     def test_cancel_removes_from_pending(self):
-        executor, _ = self._make_executor()
+        executor, _, processor = self._make_executor()
         order = _limit_order("BUY", "48000")
+        self._register_order(processor, order)
         executor.submit_order(order)
         assert executor.pending_count == 1
         executor.cancel_order("C001")

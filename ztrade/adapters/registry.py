@@ -75,7 +75,7 @@ class AdapterRegistry:
         mode: str,
         symbols: list[str],
         data_engine: Any,
-        on_degraded: Optional[Callable[[str], None]] = None,
+        connection_manager: Optional[Any] = None,
         config: Optional[dict] = None,
     ) -> Optional[Any]:
         """创建行情 WebSocket 适配器实例。
@@ -83,7 +83,7 @@ class AdapterRegistry:
         Returns:
             适配器实例；paper 模式、无 symbols 或未注册时返回 None。
         """
-        if mode != "live" or not symbols:
+        if not symbols:
             return None
 
         key = exchange.lower()
@@ -96,7 +96,7 @@ class AdapterRegistry:
             return factory(
                 symbols=symbols,
                 data_engine=data_engine,
-                on_degraded=on_degraded,
+                connection_manager=connection_manager,
                 config=config or {},
             )
         except Exception:
@@ -159,11 +159,11 @@ def _auto_register(registry: AdapterRegistry) -> None:
 
         registry.register_md_adapter(
             "okx",
-            lambda symbols, data_engine, on_degraded, config: OKXMarketDataAdapter(
+            lambda symbols, data_engine, connection_manager, config: OKXMarketDataAdapter(
                 symbols=symbols,
                 data_engine=data_engine,
                 demo=config.get("okx_demo", False),
-                on_degraded=on_degraded,
+                connection_manager=connection_manager,
             ),
         )
     except ImportError:
@@ -188,10 +188,10 @@ def _auto_register(registry: AdapterRegistry) -> None:
 
         registry.register_md_adapter(
             "binance",
-            lambda symbols, data_engine, on_degraded, config: BinanceMarketDataAdapter(
+            lambda symbols, data_engine, connection_manager, config: BinanceMarketDataAdapter(
                 symbols=symbols,
                 data_engine=data_engine,
-                on_degraded=on_degraded,
+                connection_manager=connection_manager,
             ),
         )
     except ImportError:

@@ -91,6 +91,7 @@ class SignalEngine:
         self._bus = bus
         self._cache = cache
         self._filter_chain = FilterChain()
+        self._paused = False
         # strategy_id -> strategy instance
         self._strategies: dict[str, BaseStrategy] = {}
         # instrument_id -> list of strategy_ids
@@ -140,9 +141,25 @@ class SignalEngine:
 
         logger.info("Unregistered strategy '%s'", strategy_id)
 
+    def pause(self) -> None:
+        """Suspend signal generation (order tracking continues)."""
+        self._paused = True
+        logger.info("SignalEngine paused")
+
+    def resume(self) -> None:
+        """Resume signal generation."""
+        self._paused = False
+        logger.info("SignalEngine resumed")
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
     def _on_candle(self, event: CandleEvent) -> None:
         """Called by MessageBus for every candle event."""
         if not event.is_closed:
+            return
+        if self._paused:
             return
 
         strategy_ids = self._instrument_strategies.get(event.instrument_id, [])

@@ -72,9 +72,15 @@ class TradingConfig(BaseModel):
     @classmethod
     def from_env(cls) -> "TradingConfig":
         """Load config from environment variables."""
+        
+        # Parse comma-separated symbols
+        symbols_str = os.getenv("ZTRADE_SYMBOLS", "")
+        symbols = [s.strip() for s in symbols_str.split(",")] if symbols_str else []
+        
         return cls(
             exchange=os.getenv("ZTRADE_EXCHANGE", "okx"),
             mode=os.getenv("ZTRADE_MODE", "paper"),
+            symbols=symbols,
             redis_url=os.getenv("REDIS_URL"),
             api_key=os.getenv("ZTRADE_API_KEY"),
             webhook_secret=os.getenv("ZTRADE_WEBHOOK_SECRET"),

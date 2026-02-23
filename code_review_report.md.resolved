@@ -1,0 +1,282 @@
+# Z-Trade 全项目代码精读报告
+
+## 团队与分工
+
+| 代号 | 关注维度 | 精读模块 |
+|------|---------|---------|
+| 🏗️ **Arch** | 架构一致性、依赖方向、抽象质量 | core, infra, trading_node, registry |
+| 🔥 **Ship** | 代码质量、可运行性、冗余代码 | data, execution, webapi, main.py |
+| 💰 **Quant** | 交易正确性、资金安全、数值精度 | risk, portfolio, paper_executor, backtest |
+| 🧪 **QA** | 可测试性、可观测性、错误处理 | signal, message_bus, order_processor, AI |
+
+---
+
+## 一、Critical 级别发现（直接影响资金安全或系统可用性）
+
+### 🔴 C1: PaperExecutor 事件发布到错误的 topic
+
+**发现者**：Quant
+
+[paper_executor.py:80](file:///Users/zz/Documents/product/z-trade/ztrade/execution/paper_executor.py#L80)
+
+```python
+# PaperExecutor 直接发布到 events.order.{strategy_id}
+self._bus.publish(f"events.order.{order.strategy_id}", submitted)
+```
+
+同时 [order_processor.py:97](file:///Users/zz/Documents/product/z-trade/ztrade/execution/order_processor.py#L97) 也发布到 **同一个 topic**：
+
+```python
+# OrderProcessor 也发布到 events.order.{strategy_id}
+self._bus.publish(topic, event)
+```
+
+**问题**：`PaperExecutor.submit_order()` 发布 [OrderSubmitted](file:///Users/zz/Documents/product/z-trade/ztrade/core/events/order.py#52-55) / [OrderAccepted](file:///Users/zz/Documents/product/z-trade/ztrade/core/events/order.py#57-62)，然后 `ExecutionEngine._on_order_event()` 收到后交给 `OrderProcessor.process()`，后者 **再次发布同一个事件到同一个 topic**。
+
+**后果**：`Portfolio._on_order_event()` 会收到 **两次相同的 OrderFilled 事件**。虽然 [OrderProcessor](file:///Users/zz/Documents/product/z-trade/ztrade/execution/order_processor.py#30-111) 有 `_seen_event_ids` 去重，但 PaperExecutor 绕过了 OrderProcessor 直接发布，这些事件 **没有经过去重**。
+
+> [!CAUTION]
+> 如果 [OrderFilled](file:///Users/zz/Documents/product/z-trade/ztrade/core/events/order.py#71-81) 被 Portfolio 处理两次，持仓数量会 **翻倍**，PnL 计算错误。
+
+**修复方向**：PaperExecutor 应该发布到不同的 topic（如 `events.order_raw.*`），让 ExecutionEngine 接收后统一通过 OrderProcessor 处理和分发。
+
+---
+
+### 🔴 C2: ExecutionEngine 订阅了 `events.order_raw.*` 但 PaperExecutor 发布到 `events.order.*`
+
+**发现者**：QA
+
+[ExecutionEngine](file:///Users/zz/Documents/product/z-trade/ztrade/execution/execution_engine.py#47-193) 在 [L83](file:///Users/zz/Documents/product/z-trade/ztrade/execution/execution_engine.py#L83) 订阅的是 `events.order_raw.{event_type}`：
+
+```python
+self._bus.subscribe(f"events.order_raw.{event_type}", self._on_order_event)
+```
+
+但 [PaperExecutor](file:///Users/zz/Documents/product/z-trade/ztrade/execution/paper_executor.py#34-201) 在 [L80](file:///Users/zz/Documents/product/z-trade/ztrade/execution/paper_executor.py#L80) 发布到 `events.order.{strategy_id}`：
+
+```python
+self._bus.publish(f"events.order.{order.strategy_id}", submitted)
+```
+
+**后果**：ExecutionEngine **收不到** PaperExecutor 发布的事件，因为 topic 不匹配（`events.order_raw.*` ≠ `events.order.*`）。结果是 OrderProcessor **永远不会处理** PaperExecutor 的 Submitted/Accepted/Filled 事件，Order 状态机卡在 INITIALIZED。
+
+但在实际运行中系统似乎正常工作，原因可能是：
+- PaperExecutor 的事件 **直接被 Portfolio 捕获**（Portfolio 订阅了 `events.order.*`）
+- 但 Order 的状态机 **没有被正确推进**
+
+> [!CAUTION]
+> Order 实体的状态永远是 `INITIALIZED`，不会转变为 `SUBMITTED` → `ACCEPTED` → `FILLED`。这意味着 `order.is_closed` 永远为 False，终端订单的 TTL 清理不会生效，内存泄漏。
+
+---
+
+### 🔴 C3: Position.apply() 没有幂等保护
+
+**发现者**：Quant
+
+[position.py:44](file:///Users/zz/Documents/product/z-trade/ztrade/core/entities/position.py#L44)
+
+```python
+def apply(self, fill) -> None:
+    self._fills.append(fill)
+    # 直接修改数量和成本... 没有检查 fill 是否重复
+```
+
+结合 C1 的双重发布问题，同一个 [OrderFilled](file:///Users/zz/Documents/product/z-trade/ztrade/core/events/order.py#71-81) 可能被 [apply()](file:///Users/zz/Documents/product/z-trade/ztrade/core/entities/order.py#73-110) 处理两次，导致持仓数量和成本翻倍。
+
+**修复方向**：在 [apply()](file:///Users/zz/Documents/product/z-trade/ztrade/core/entities/order.py#73-110) 中检查 `fill.event_id` 是否已存在于 `self._fills` 中。
+
+---
+
+## 二、High 级别发现（影响可靠性或数据一致性）
+
+### 🟠 H1: LiveMessageBus 和 BacktestMessageBus 代码完全相同
+
+**发现者**：Arch
+
+[message_bus.py](file:///Users/zz/Documents/product/z-trade/ztrade/infra/message_bus.py) 中两个类的实现 **逐字相同**（L27-82 vs L85-145）。
+
+```diff
+ class BacktestMessageBus(IMessageBus):
+-    # 完全相同的实现
++    pass  # 应该直接继承或使用同一个类
+ class LiveMessageBus(IMessageBus):
+-    # 完全相同的实现
++    pass
+```
+
+**问题**：维护时改一个忘改另一个。实际上 [LiveMessageBus](file:///Users/zz/Documents/product/z-trade/ztrade/infra/message_bus.py#85-145) docstring 声称"asyncio-aware"，但实现完全是同步的。
+
+**修复方向**：删除一个，用别名：`LiveMessageBus = BacktestMessageBus`。
+
+---
+
+### 🟠 H2: DataEngine 聚合与文档矛盾 + frozen dataclass 潜在 Bug
+
+**发现者**：Ship
+
+[data_engine.py](file:///Users/zz/Documents/product/z-trade/ztrade/data/data_engine.py) 的 docstring 说"Aggregate closed 1m bars into higher timeframes"，但 L135 的 [on_raw_candle()](file:///Users/zz/Documents/product/z-trade/ztrade/data/data_engine.py#123-142) 对 **所有 candle（包括 open 的）** 都触发聚合：
+
+```python
+# L135: Process all candles (open or closed) into aggregations
+targets = _AGGREGATE_TARGETS.get(event.interval)
+```
+
+这导致 [_PartialBar](file:///Users/zz/Documents/product/z-trade/ztrade/data/data_engine.py#52-104) 对未关闭 K 线也做 OHLCV 累加，产生不准确的中间周期数据。
+
+且之前的 conversation 中已发现 [Candle](file:///Users/zz/Documents/product/z-trade/ztrade/core/entities/candle.py#20-34) 是 frozen dataclass，但 `_PartialBar.to_candle_event()` 创建新的 [CandleEvent](file:///Users/zz/Documents/product/z-trade/ztrade/core/events/market.py#27-41)（也是 frozen）——这部分其实 OK，但需要确认不会尝试修改 frozen 对象。
+
+**修复方向**：在聚合前添加 `if not candle.is_closed: return` 守卫。
+
+---
+
+### 🟠 H3: RiskEngine._build_context() 对 entry_price 的近似不准确
+
+**发现者**：Quant
+
+[risk_engine.py:286](file:///Users/zz/Documents/product/z-trade/ztrade/risk/risk_engine.py#L286)
+
+```python
+candles = self._cache.get_candles(event.instrument_id, "1m", n=1)
+if candles:
+    entry_price = candles[-1].close  # 用最新 1m K线收盘价
+elif event.stop_loss:
+    entry_price = event.stop_loss    # 回退到 stop_loss ← ⚠️
+else:
+    entry_price = Decimal(0)         # 0 ← ⚠️⚠️⚠️
+```
+
+**问题**：
+1. `entry_price = Decimal(0)` 会导致 `notional = qty * 0 = 0`，所有 REDUCE 规则失效，Phase 3 的最小价值检查也通过（0 < 100 → 误 REJECT）
+2. 用 `stop_loss` 作为 [entry_price](file:///Users/zz/Documents/product/z-trade/ztrade/core/entities/position.py#120-123) 估计不准，会影响仓位大小计算
+
+---
+
+### 🟠 H4: main.py 启动顺序问题 — node.start() 阻塞但未注册策略
+
+**发现者**：Ship
+
+[main.py:35](file:///Users/zz/Documents/product/z-trade/main.py#L35)
+
+```python
+node.start()  # 启动 node，但此时 signal_engine 没有任何注册策略
+```
+
+`node.start()` 走完 5 个阶段后进入 RUNNING，但 **没有任何策略注册到 SignalEngine**。系统虽然运行、接收 K 线，但不会产生任何交易信号。
+
+**修复方向**：在 Stage 4 或 main.py 中注册策略：
+
+```python
+from ztrade.signal.strategies.ma_cross import MACrossStrategy
+node._signal_engine.register_strategy(MACrossStrategy(clock=node._clock))
+```
+
+---
+
+### 🟠 H5: Interval 枚举定义重复
+
+**发现者**：QA
+
+[Interval](file:///Users/zz/Documents/product/z-trade/ztrade/core/events/market.py#12-19) 在两个地方定义：
+- [candle.py:11](file:///Users/zz/Documents/product/z-trade/ztrade/core/entities/candle.py#L11)：`class Interval(Enum):`（无 [str](file:///Users/zz/Documents/product/z-trade/ztrade/backtest/engine.py#264-266) mixin）  
+- [market.py:12](file:///Users/zz/Documents/product/z-trade/ztrade/core/events/market.py#L12)：`class Interval(str, Enum):`（有 [str](file:///Users/zz/Documents/product/z-trade/ztrade/backtest/engine.py#264-266) mixin）
+
+系统中大量使用 `Interval.M1.value` → `"1m"`，但这两个 [Interval](file:///Users/zz/Documents/product/z-trade/ztrade/core/events/market.py#12-19) 类 **不是同一个对象**。如果某处导入了错误的版本，`isinstance` 和 `match` 检查可能失败。
+
+---
+
+## 三、Medium 级别发现（影响可维护性或存在隐患）
+
+### 🟡 M1: MessageBus handler 异常静默吞掉
+
+已在 [MessageBus 决策验证](file:///Users/zz/.gemini/antigravity/brain/8715ca70-90d3-4687-9859-c673bdd6fee8/messagebus_validation.md) 中详细分析。核心 handler（如 Portfolio）异常不应被 catch + continue。
+
+### 🟡 M2: Cache._serialize() 对 private 属性无效
+
+[cache.py:222](file:///Users/zz/Documents/product/z-trade/ztrade/infra/cache.py#L222)
+
+```python
+if hasattr(obj, "__dict__"):
+    return {k: str(v) if isinstance(v, Decimal) else v for k, v in obj.__dict__.items()}
+```
+
+[Order](file:///Users/zz/Documents/product/z-trade/ztrade/core/entities/order.py#48-192) 和 [Position](file:///Users/zz/Documents/product/z-trade/ztrade/core/entities/position.py#19-145) 的所有属性都以 `_` 开头（如 [_status](file:///Users/zz/Documents/product/z-trade/ztrade/infra/cache.py#226-234), `_quantity`），所以序列化结果的 key 都带下划线。Redis 里存的是 `{"_status": "FILLED", "_quantity": "0.01"}`。在从 Redis 恢复时，带下划线的 key 不太规范。
+
+### 🟡 M3: BacktestEngine._build_trade_records() 逻辑错误
+
+[backtest/engine.py:244](file:///Users/zz/Documents/product/z-trade/ztrade/backtest/engine.py#L244)
+
+```python
+if len(fills) >= 2:
+    entry = fills[0]
+    exit_ = fills[-1]
+```
+
+一笔交易的 entry 和 exit 来自 **不同的 Order**（开仓订单和平仓订单）。但代码是遍历 **单个 Order 的 Fills**，检查 `len(fills) >= 2`——一个 MARKET 订单只会有 1 次完全成交。所以 `len(fills) >= 2` 基本不会成立，trades 列表会是空的。
+
+### 🟡 M4: `paper_executor.py:53` 引用未导入的 `Any`
+
+```python
+connection_manager: Optional[Any] = None,  # Any 没有 import
+```
+
+这会在 runtime 没问题（Python 不检查类型注解），但 mypy 会报错。
+
+### 🟡 M5: TradingNode._cmd_pause() 调用 signal_engine.pause() 但方法不存在
+
+[node.py:362](file:///Users/zz/Documents/product/z-trade/ztrade/trading_node/node.py#L362)
+
+```python
+self._signal_engine.pause()
+```
+
+[SignalEngine](file:///Users/zz/Documents/product/z-trade/ztrade/signal/signal_engine.py#77-210) 类没有定义 [pause()](file:///Users/zz/Documents/product/z-trade/ztrade/trading_node/node.py#359-363) 或 [resume()](file:///Users/zz/Documents/product/z-trade/ztrade/trading_node/node.py#364-368) 方法。调用会抛 `AttributeError`，PAUSE 命令会静默失败（被 CommandHandler catch + log）。
+
+---
+
+## 四、Low 级别发现（改善建议）
+
+| ID | 发现者 | 描述 |
+|----|--------|------|
+| L1 | Ship | `RuntimeConfig.set()` 的 `except: pass` 完全吞掉 Redis 异常，至少打个 warning |
+| L2 | Arch | [Candle](file:///Users/zz/Documents/product/z-trade/ztrade/core/entities/candle.py#20-34) 实体和 [CandleEvent](file:///Users/zz/Documents/product/z-trade/ztrade/core/events/market.py#27-41) 字段几乎完全相同，考虑统一为一个类 |
+| L3 | QA | `OrderProcessor._seen_event_ids` 是 [set](file:///Users/zz/Documents/product/z-trade/ztrade/infra/runtime_config.py#72-80)，永远追加不清理，长时间运行会内存泄漏 |
+| L4 | Ship | [HistoricalDataSource](file:///Users/zz/Documents/product/z-trade/ztrade/data/historical_source.py#38-161) 用 `itertuples()` 逐行构建 CandleEvent，10 万行数据时会很慢，可用向量化 |
+| L5 | Arch | `TradingNode._stage4_init_engines()` 导入了 `MakerTakerFeeModel` / `SlippageFillModel` 但未使用 |
+| L6 | QA | `SignalEngine._on_candle()` 的 logger.error 第二个参数应该是 exc 不是 instrument_id |
+
+---
+
+## 五、模块质量评分
+
+| 模块 | 代码质量 | 架构一致性 | 交易安全 | 总评 |
+|------|---------|-----------|---------|------|
+| core/entities | ⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐ | 事件溯源设计优秀，但 Position 缺幂等保护 |
+| core/events | ⭐⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐⭐ | frozen dataclass 好，但 Interval 重复定义 |
+| infra/cache | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ | L1/L2 设计合理，序列化有小问题 |
+| infra/message_bus | ⭐⭐ | ⭐⭐ | ⭐⭐ | 两个类完全相同，异常处理危险 |
+| infra/其他 | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | clock/connection_manager/command_handler 设计扎实 |
+| signal | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | FilterChain + 策略注册清晰，缺 pause/resume |
+| risk | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 8 规则链最成熟的模块，entry_price 回退要改 |
+| execution | ⭐⭐⭐ | ⭐⭐ | ⭐⭐ | topic 路由混乱（C1/C2），核心问题 |
+| portfolio | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ | PnL 逻辑正确，依赖 fill 不重复的前提 |
+| backtest | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ | 引擎框架好，trade_records 构建有 bug |
+| trading_node | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐ | 生命周期管理完善，缺策略注册入口 |
+| adapters/registry | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 设计优秀，扩展性好 |
+
+---
+
+## 六、优先级排序的修复清单
+
+| 优先级 | ID | 描述 | 风险 |
+|--------|-----|------|------|
+| **P0** | C1+C2 | 修复 PaperExecutor 事件路由，让所有订单事件通过 OrderProcessor 统一发布 | 双倍持仓 |
+| **P0** | C3 | Position.apply() 添加 fill 幂等检查 | 重复成交 |
+| **P1** | H1 | 合并两个 MessageBus 实现 | 维护风险 |
+| **P1** | H2 | DataEngine 聚合添加 is_closed 守卫 | 假信号 |
+| **P1** | H4 | main.py 添加策略注册 | 系统空转 |
+| **P1** | H5 | 统一 Interval 枚举定义 | 类型检查失败 |
+| **P2** | H3 | 改善 entry_price 回退逻辑 | 风控不准 |
+| **P2** | M1 | MessageBus 区分核心/观察者异常处理 | 信号丢失 |
+| **P2** | M3 | 修复 BacktestEngine trade records 构建 | 回测指标错误 |
+| **P2** | M5 | 为 SignalEngine 添加 pause()/resume() | PAUSE 命令无效 |
+| **P3** | L1-L6 | 各项小改善 | 可维护性 |

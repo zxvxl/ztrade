@@ -21,7 +21,7 @@ def _dummy_executor_factory(cfg: dict):
     return mock
 
 
-def _dummy_md_factory(symbols, data_engine, on_degraded=None, config=None):
+def _dummy_md_factory(symbols, data_engine, connection_manager=None, config=None):
     mock = MagicMock()
     mock._symbols = symbols
     mock._config = config
@@ -109,11 +109,12 @@ class TestCreateExecutor:
 # ── create_md_adapter ─────────────────────────────────────────────────────────
 
 class TestCreateMdAdapter:
-    def test_paper_mode_returns_none(self):
+    def test_paper_mode_still_returns_md_adapter(self):
+        """MD adapter is needed in paper mode for market data."""
         reg = _make_registry()
         reg.register_md_adapter("okx", _dummy_md_factory)
         result = reg.create_md_adapter("okx", "paper", ["BTC-USDT"], MagicMock())
-        assert result is None
+        assert result is not None
 
     def test_empty_symbols_returns_none(self):
         reg = _make_registry()
@@ -144,24 +145,24 @@ class TestCreateMdAdapter:
         result = reg.create_md_adapter("okx", "live", ["BTC-USDT"], MagicMock())
         assert result is None
 
-    def test_config_and_on_degraded_forwarded(self):
+    def test_config_and_connection_manager_forwarded(self):
         reg = _make_registry()
         captured = {}
 
-        def capturing_factory(symbols, data_engine, on_degraded=None, config=None):
+        def capturing_factory(symbols, data_engine, connection_manager=None, config=None):
             captured["symbols"] = symbols
-            captured["on_degraded"] = on_degraded
+            captured["connection_manager"] = connection_manager
             captured["config"] = config
             return MagicMock()
 
         reg.register_md_adapter("okx", capturing_factory)
-        cb = MagicMock()
+        cm = MagicMock()
         reg.create_md_adapter(
             "okx", "live", ["ETH-USDT"], MagicMock(),
-            on_degraded=cb, config={"okx_demo": True}
+            connection_manager=cm, config={"okx_demo": True}
         )
         assert captured["symbols"] == ["ETH-USDT"]
-        assert captured["on_degraded"] is cb
+        assert captured["connection_manager"] is cm
         assert captured["config"] == {"okx_demo": True}
 
 

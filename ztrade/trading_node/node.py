@@ -173,7 +173,7 @@ class TradingNode:
             except Exception as exc:
                 raise RuntimeError("Redis ping failed") from exc
             self._state_manager = RedisStateManager(
-                redis_client=self._redis, exchange=self._exchange
+                redis_client=self._redis
             )
             logger.info("[Stage 2] Redis connected")
         else:
@@ -188,6 +188,8 @@ class TradingNode:
             on_degraded=self._on_degraded,
             on_recovered=self._on_recovered,
         )
+        if self._redis is not None:
+            self._connection_manager.on_redis_connected()
         logger.info("[Stage 3] ConnectionManager initialised")
 
     def _stage4_init_engines(self) -> None:
@@ -258,8 +260,8 @@ class TradingNode:
         else:
             executor = PaperExecutor(
                 clock=self._clock,
-                bus=self._bus,
                 cache=self._cache,
+                connection_manager=self._connection_manager,
             )
             logger.info("[Stage 4] Using PaperExecutor (%s mode)", self._mode)
 
@@ -269,7 +271,7 @@ class TradingNode:
             mode=self._mode,
             symbols=self._config.get("symbols", []),
             data_engine=self._data_engine,
-            on_degraded=self._on_degraded,
+            connection_manager=self._connection_manager,
             config=self._config,
         )
         if self._md_adapter is not None:
