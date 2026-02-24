@@ -33,6 +33,8 @@ from datetime import datetime, timezone, timedelta
 from enum import Enum
 from typing import Any, Optional
 
+from ztrade.core.config import TradingConfig
+
 logger = logging.getLogger(__name__)
 
 # Heartbeat interval / liveness threshold
@@ -67,12 +69,12 @@ class TradingNode:
         exchange: str,
         mode: str = "paper",
         redis_client: Optional[Any] = None,
-        config: Optional[dict] = None,
+        config: Optional[TradingConfig] = None,
     ) -> None:
         self._exchange = exchange
         self._mode = mode
         self._redis = redis_client
-        self._config = config or {}
+        self._config = config or TradingConfig()
         self._state = NodeState.STARTING
 
         # Engines — populated during init_engines stage
@@ -160,7 +162,7 @@ class TradingNode:
 
     def _stage1_load_config(self) -> None:
         """Stage 1: validate config, initialise logger level."""
-        log_level = self._config.get("log_level", "INFO").upper()
+        log_level = self._config.log_level.upper()
         logging.getLogger("ztrade").setLevel(getattr(logging, log_level, logging.INFO))
         logger.info("[Stage 1] Config loaded (exchange=%s)", self._exchange)
 
@@ -261,7 +263,7 @@ class TradingNode:
         live_executor = _registry.create_executor(
             exchange=self._exchange,
             mode=self._mode,
-            config=self._config,
+            config=self._config.model_dump(),
         )
         if live_executor is not None:
             executor = live_executor
@@ -280,17 +282,17 @@ class TradingNode:
         self._md_adapter = _registry.create_md_adapter(
             exchange=self._exchange,
             mode=self._mode,
-            symbols=self._config.get("symbols", []),
+            symbols=self._config.symbols,
             data_engine=self._data_engine,
             connection_manager=self._connection_manager,
-            config=self._config,
+            config=self._config.model_dump(),
         )
         if self._md_adapter is not None:
             self._md_adapter.start()
             logger.info(
                 "[Stage 4] %s MD adapter started for %s",
                 self._exchange.upper(),
-                self._config.get("symbols", []),
+                self._config.symbols,
             )
 
         order_processor = OrderProcessor(cache=self._cache, bus=self._bus)
@@ -330,7 +332,7 @@ class TradingNode:
                 risk_engine=self._risk_engine,
                 signal_engine=self._signal_engine,
                 command_handler=self._command_handler,
-                config=self._config,
+                config=self._config.model_dump(),
             )
         except Exception:
             logger.warning("AIAutonomyEngine failed to initialise — AI layer disabled", exc_info=True)
@@ -344,8 +346,8 @@ class TradingNode:
         import importlib
         from decimal import Decimal
 
-        strategies_cfg = self._config.get("strategies", [])
-        symbols = self._config.get("symbols", [])
+        strategies_cfg = self._config.strategies
+        symbols = self._config.symbols
 
         for entry in strategies_cfg:
             cls_path = entry["class"]

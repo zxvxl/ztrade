@@ -47,6 +47,7 @@ from ztrade.infra.cache import Cache
 from ztrade.infra.clock import SimulatedClock
 from ztrade.infra.message_bus import BacktestMessageBus
 from ztrade.portfolio.portfolio import Portfolio
+from ztrade.risk.protection_engine import ProtectionEngine
 from ztrade.risk.risk_engine import RiskEngine
 from ztrade.signal.base_strategy import BaseStrategy
 from ztrade.signal.signal_engine import SignalEngine
@@ -150,6 +151,14 @@ class BacktestEngine:
         )
         self._signal_engine.register_strategy(strategy)
 
+        # -- ProtectionEngine (dual-layer stop loss) -------------------------
+        self._protection_engine = ProtectionEngine(
+            clock=self._clock,
+            bus=self._bus,
+            cache=self._cache,
+            execution_engine=self._exec_engine,
+        )
+
         # -- Historical data source -----------------------------------------
         self._source = HistoricalDataSource(data_root=config.data_root)
 
@@ -159,6 +168,12 @@ class BacktestEngine:
 
         # Subscribe to risk decisions for signal stats
         self._bus.subscribe("events.risk_decision.*", self._on_risk_decision)
+
+        # Subscribe to position events for protection registration
+        self._bus.subscribe("events.position.*", self._on_position_event)
+
+        # Track stop loss from signals for protection registration
+        self._signal_stop_loss: dict[str, Decimal] = {}  # key: "strategy_id:instrument_id"
 
     # ---- Public API -------------------------------------------------------
 
@@ -233,6 +248,33 @@ class BacktestEngine:
             self._result.approved_signals += 1
         else:
             self._result.rejected_signals += 1
+
+        # Track stop loss from signal for protection registration
+        signal = event.signal_event
+        key = f"{signal.strategy_id}:{signal.instrument_id}"
+        self._signal_stop_loss[key] = signal.stop_loss
+
+    def _on_position_event(self, event) -> None:
+        from ztrade.core.events.position import PositionOpened
+
+        if isinstance(event, PositionOpened):
+            key = f"{event.strategy_id}:{event.instrument_id}"
+            stop_loss = self._signal_stop_loss.pop(key, None)
+
+            if stop_loss and stop_loss > 0:
+                direction = event.side  # "LONG" or "SHORT"
+                self._protection_engine.register_protection(
+                    position_id=event.position_id,
+                    instrument_id=event.instrument_id,
+                    strategy_id=event.strategy_id,
+                    direction=direction,
+                    quantity=event.quantity,
+                    stop_price=stop_loss,
+                )
+                logger.debug(
+                    "Protection registered for %s: %s @%s",
+                    event.position_id, direction, stop_loss
+                )
 
     def _build_trade_records(self) -> None:
         """Convert closed positions into TradeRecord list.

@@ -16,21 +16,19 @@ def main():
     
     # 2. 初始化 Redis 客户端并注入 WebAPI 依赖
     import redis
-    
+
     redis_client = None
     if cfg.redis_url:
         redis_client = redis.from_url(cfg.redis_url, decode_responses=True)
-    
+
     deps.configure(redis_client=redis_client)
-    
+
     # 3. 启动交易节点 (连接交易所，例如 OKX)
-    node_config = cfg.to_node_config()
-    
     node = TradingNode(
-        exchange=cfg.exchange, 
+        exchange=cfg.exchange,
         mode=cfg.mode,
-        redis_client=redis_client, # 传入初始化好的 Redis 客户端
-        config=node_config
+        redis_client=redis_client,
+        config=cfg
     )
     node.start()
     

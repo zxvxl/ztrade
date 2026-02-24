@@ -108,6 +108,8 @@ class RiskEngine:
 
         # Subscribe to all signal topics
         self._bus.subscribe("events.signal.*", self._on_signal_event)
+        # Subscribe to 1m candles for position monitoring (R1/R5 monitoring)
+        self._bus.subscribe("events.candle.*.1m", self._on_candle_for_monitoring)
         logger.info("RiskEngine initialized (state=READY)")
 
     # ---- Public API -------------------------------------------------------
@@ -146,6 +148,95 @@ class RiskEngine:
         self._r5 = R5Margin(limit=_pct("max_margin_utilization", 80.0))
         self._r6 = R6SameDirection(limit=_pct("same_dir_exposure_pct", 50.0))
         logger.info("RiskEngine rules updated from RuntimeConfig")
+
+    # ---- Position monitoring (second line of defense) ---------------------
+
+    def _on_candle_for_monitoring(self, event) -> None:
+        """Monitor open positions on every 1m closed bar.
+
+        Checks R1 (daily loss) and R5 (margin utilization) for active positions.
+        If limits breached, emits EXIT SignalEvent to force close.
+        Also handles HALTED state recovery when losses retreat to 70% threshold.
+        """
+        if not hasattr(event, 'is_closed') or not event.is_closed:
+            return
+        if not hasattr(event, 'close') or not hasattr(event, 'instrument_id'):
+            return
+
+        from ztrade.core.events.market import SignalEvent, SignalType
+
+        # Get account state
+        account = self._cache.get_account()
+        balance = Decimal(str(account.get("balance", "0")))
+        if balance <= 0:
+            return
+
+        used_margin = Decimal(str(account.get("used_margin", "0")))
+        margin_usage_pct = used_margin / balance
+
+        # Check R5: margin utilization
+        r5_limit = getattr(self._r5, '_limit', Decimal("0.8"))
+        if margin_usage_pct > r5_limit:
+            logger.warning(
+                "R5 margin limit breached: %.2f%% > %.2f%% — forcing position reductions",
+                float(margin_usage_pct * 100), float(r5_limit * 100)
+            )
+            # Emit EXIT signals for all positions to reduce margin
+            for key, pos in self._cache.get_all_positions().items():
+                if hasattr(pos, 'is_closed') and pos.is_closed:
+                    continue
+                if hasattr(pos, 'instrument_id') and hasattr(pos, 'strategy_id'):
+                    exit_signal = SignalEvent(
+                        event_id=str(uuid.uuid4()),
+                        instrument_id=pos.instrument_id,
+                        strategy_id=pos.strategy_id,
+                        signal_type=SignalType.EXIT,
+                        ts_event=self._clock.timestamp_ms(),
+                    )
+                    self._bus.publish(f"events.signal.{pos.strategy_id}", exit_signal)
+                    logger.info(
+                        "Auto EXIT emitted for %s %s (margin deleveraging)",
+                        pos.strategy_id, pos.instrument_id
+                    )
+
+        # Check R1: daily loss with HALTED recovery logic
+        all_pnl = self._cache.get_all_daily_pnl()
+        account_daily_pnl = sum(all_pnl.values(), Decimal(0))
+        daily_loss_pct = abs(account_daily_pnl) / balance if account_daily_pnl < 0 else Decimal(0)
+        r1_limit = getattr(self._r1, '_limit', Decimal("0.05"))
+
+        if self._state == EngineState.HALTED:
+            # Recovery logic: if loss retreats to 70% of threshold, resume REDUCED mode
+            if daily_loss_pct < r1_limit * Decimal("0.7"):
+                logger.info(
+                    "HALTED recovery: daily loss %.2f%% < 70%% of threshold — resuming REDUCED mode",
+                    float(daily_loss_pct * 100)
+                )
+                self._state = EngineState.READY  # Resume but quantity will still be reduced by rules
+        else:
+            if daily_loss_pct >= r1_limit:
+                self._state = EngineState.HALTED
+                logger.error(
+                    "R1 daily loss limit breached: %.2f%% >= %.2f%% — HALTING all new opens",
+                    float(daily_loss_pct * 100), float(r1_limit * 100)
+                )
+                # Emit EXIT signals for all positions
+                for key, pos in self._cache.get_all_positions().items():
+                    if hasattr(pos, 'is_closed') and pos.is_closed:
+                        continue
+                    if hasattr(pos, 'instrument_id') and hasattr(pos, 'strategy_id'):
+                        exit_signal = SignalEvent(
+                            event_id=str(uuid.uuid4()),
+                            instrument_id=pos.instrument_id,
+                            strategy_id=pos.strategy_id,
+                            signal_type=SignalType.EXIT,
+                            ts_event=self._clock.timestamp_ms(),
+                        )
+                        self._bus.publish(f"events.signal.{pos.strategy_id}", exit_signal)
+                        logger.info(
+                            "Auto EXIT emitted for %s %s (daily loss circuit breaker)",
+                            pos.strategy_id, pos.instrument_id
+                        )
 
     # ---- Signal handler ---------------------------------------------------
 
