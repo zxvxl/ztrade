@@ -46,7 +46,7 @@ def _build_snapshot() -> dict:
             bal = float(account.get("balance", 0))
             if bal > 0:
                 portfolio["total_equity"] += bal
-            pos_map = getattr(pf, "_positions", {})
+            pos_map = pf.get_all_positions() if hasattr(pf, "get_all_positions") else {}
             portfolio["positions_count"] += len(pos_map)
             for key, pos in pos_map.items():
                 strategy_id, instrument_id = key.split(":", 1)

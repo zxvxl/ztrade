@@ -72,7 +72,7 @@ class TestTradesRoute:
 
     def test_empty_portfolio_returns_empty(self, client):
         portfolio = MagicMock()
-        portfolio._positions = {}
+        portfolio.get_all_positions.return_value = {}
         cache = MagicMock()
         cache.get_all_positions.return_value = {}
         node = _make_node(portfolio=portfolio, cache=cache)
@@ -84,7 +84,7 @@ class TestTradesRoute:
     def test_open_position_in_result(self, client):
         pos = _make_position(side="LONG", qty="0.01", entry="42000", is_closed=False)
         portfolio = MagicMock()
-        portfolio._positions = {"ma_cross:BTCUSDT": pos}
+        portfolio.get_all_positions.return_value = {"ma_cross:BTCUSDT": pos}
         cache = MagicMock()
         cache.get_all_positions.return_value = {}
         node = _make_node(portfolio=portfolio, cache=cache)
@@ -102,7 +102,7 @@ class TestTradesRoute:
     def test_record_contains_required_fields(self, client):
         pos = _make_position()
         portfolio = MagicMock()
-        portfolio._positions = {"strat1:BTCUSDT": pos}
+        portfolio.get_all_positions.return_value = {"strat1:BTCUSDT": pos}
         cache = MagicMock()
         cache.get_all_positions.return_value = {}
         node = _make_node(portfolio=portfolio, cache=cache)
@@ -119,7 +119,7 @@ class TestTradesRoute:
     def test_limit_parameter_respected(self, client):
         portfolio = MagicMock()
         # Create 5 positions
-        portfolio._positions = {
+        portfolio.get_all_positions.return_value = {
             f"strat{i}:BTCUSDT": _make_position() for i in range(5)
         }
         cache = MagicMock()
@@ -134,7 +134,7 @@ class TestTradesRoute:
     def test_ai_action_annotation(self, client):
         pos = _make_position()
         portfolio = MagicMock()
-        portfolio._positions = {"ma_cross:BTCUSDT": pos}
+        portfolio.get_all_positions.return_value = {"ma_cross:BTCUSDT": pos}
         cache = MagicMock()
         cache.get_all_positions.return_value = {}
 

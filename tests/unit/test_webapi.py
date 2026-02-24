@@ -147,7 +147,7 @@ class TestPositions:
         pos.avg_entry_price = Decimal("42000")
 
         portfolio = MagicMock()
-        portfolio._positions = {"strat1:BTCUSDT": pos}
+        portfolio.get_all_positions.return_value = {"strat1:BTCUSDT": pos}
 
         node = MagicMock()
         node.state = NodeState.RUNNING

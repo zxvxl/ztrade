@@ -48,8 +48,6 @@ class Portfolio:
         self._bus = bus
         self._cache = cache
 
-        # position_key → Position  (key = f"{strategy_id}:{instrument_id}")
-        self._positions: dict[str, Position] = {}
         # Track closed positions for trade records / auditing
         self._closed_positions: list[Position] = []
 
@@ -65,10 +63,14 @@ class Portfolio:
 
     def get_position(self, strategy_id: str, instrument_id: str) -> Optional[Position]:
         key = self._position_key(strategy_id, instrument_id)
-        return self._positions.get(key)
+        pos = self._cache.get_position(key)
+        if pos is not None and pos.is_closed:
+            return None
+        return pos
 
     def get_all_positions(self) -> dict[str, Position]:
-        return dict(self._positions)
+        return {k: v for k, v in self._cache.get_all_positions().items()
+                if isinstance(v, Position) and not v.is_closed}
 
     def get_closed_positions(self) -> list[Position]:
         """Return all positions that have been closed during this session."""
@@ -86,10 +88,9 @@ class Portfolio:
 
     def get_total_unrealized_pnl(self) -> Decimal:
         total = Decimal(0)
-        for key, pos in self._positions.items():
-            if not pos.is_closed:
-                _, instrument_id = key.split(":", 1)
-                strategy_id = key.split(":")[0]
+        for key, pos in self._cache.get_all_positions().items():
+            if isinstance(pos, Position) and not pos.is_closed:
+                strategy_id, instrument_id = key.split(":", 1)
                 total += self.get_unrealized_pnl(strategy_id, instrument_id)
         return total
 
@@ -105,13 +106,12 @@ class Portfolio:
         key = self._position_key(fill.strategy_id, fill.instrument_id)
         ts = self._clock.timestamp_ms()
 
-        existing = self._positions.get(key)
+        existing = self._cache.get_position(key)
 
         if existing is None or existing.is_closed:
             # New position opened
             pos = Position(fill.instrument_id, fill.strategy_id, fill)
-            self._positions[key] = pos
-            self._cache.add_position(pos.position_id, pos)
+            self._cache.add_position(key, pos)
             self._update_daily_pnl(fill.instrument_id, fill.commission * -1)
 
             event = PositionOpened(
@@ -137,12 +137,11 @@ class Portfolio:
         else:
             prev_qty = existing.quantity
             existing.apply(fill)
-            pnl_delta = fill.commission * -1  # commission always negative
 
             if existing.is_closed:
                 # Realized PnL from the close
                 self._update_daily_pnl(fill.instrument_id, existing.realized_pnl)
-                self._cache.update_position(existing.position_id, existing)
+                self._cache.update_position(key, existing)
 
                 event = PositionClosed(
                     event_id=str(uuid.uuid4()),
@@ -157,7 +156,7 @@ class Portfolio:
                 self._bus.publish(f"events.position.{fill.strategy_id}", event)
                 # Remove from active positions but keep in closed list
                 self._closed_positions.append(existing)
-                del self._positions[key]
+                self._cache.remove_position(key)
                 self._recalculate_used_margin()
                 logger.info(
                     "Position closed: %s realized_pnl=%s",
@@ -165,7 +164,7 @@ class Portfolio:
                 )
 
             else:
-                self._cache.update_position(existing.position_id, existing)
+                self._cache.update_position(key, existing)
                 event = PositionChanged(
                     event_id=str(uuid.uuid4()),
                     position_id=existing.position_id,
@@ -197,8 +196,8 @@ class Portfolio:
         """
         total = sum(
             pos.quantity * pos.avg_entry_price
-            for pos in self._positions.values()
-            if not pos.is_closed
+            for pos in self._cache.get_all_positions().values()
+            if isinstance(pos, Position) and not pos.is_closed
         )
         self._cache.update_account({"used_margin": str(total)})
 

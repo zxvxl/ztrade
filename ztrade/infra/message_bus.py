@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import threading
 from typing import Any, Callable
 
 from ztrade.core.interfaces import IMessageBus
@@ -32,33 +33,63 @@ from ztrade.core.interfaces import IMessageBus
 logger = logging.getLogger(__name__)
 
 
-class MessageBus(IMessageBus):
-    """Synchronous message bus with wildcard topic matching.
+def _is_wildcard(topic: str) -> bool:
+    return "*" in topic or "?" in topic
+
+
+class SyncMessageBus(IMessageBus):
+    """Thread-safe synchronous message bus with optimized topic matching.
+
+    Exact topics are stored in a dict for O(1) lookup.
+    Wildcard patterns (containing * or ?) are stored separately and
+    matched via fnmatch only when needed.
 
     All handler invocations are synchronous and direct.
     Handler exceptions are logged and re-raised to the publisher.
     """
 
     def __init__(self) -> None:
-        self._handlers: dict[str, list[Callable]] = {}
+        self._lock = threading.Lock()
+        self._exact_handlers: dict[str, list[Callable]] = {}
+        self._wildcard_patterns: list[tuple[str, Callable]] = []
 
     def subscribe(self, topic: str, handler: Callable) -> None:
-        if topic not in self._handlers:
-            self._handlers[topic] = []
-        if handler not in self._handlers[topic]:
-            self._handlers[topic].append(handler)
-            logger.debug("Subscribed %s to topic '%s'", handler.__name__, topic)
+        with self._lock:
+            if _is_wildcard(topic):
+                if (topic, handler) not in self._wildcard_patterns:
+                    self._wildcard_patterns.append((topic, handler))
+                    logger.debug("Subscribed %s to wildcard topic '%s'", handler.__name__, topic)
+            else:
+                if topic not in self._exact_handlers:
+                    self._exact_handlers[topic] = []
+                if handler not in self._exact_handlers[topic]:
+                    self._exact_handlers[topic].append(handler)
+                    logger.debug("Subscribed %s to topic '%s'", handler.__name__, topic)
 
     def unsubscribe(self, topic: str, handler: Callable) -> None:
-        if topic in self._handlers:
-            try:
-                self._handlers[topic].remove(handler)
-                logger.debug("Unsubscribed %s from topic '%s'", handler.__name__, topic)
-            except ValueError:
-                pass
+        with self._lock:
+            if _is_wildcard(topic):
+                try:
+                    self._wildcard_patterns.remove((topic, handler))
+                    logger.debug("Unsubscribed %s from wildcard topic '%s'", handler.__name__, topic)
+                except ValueError:
+                    pass
+            else:
+                if topic in self._exact_handlers:
+                    try:
+                        self._exact_handlers[topic].remove(handler)
+                        logger.debug("Unsubscribed %s from topic '%s'", handler.__name__, topic)
+                    except ValueError:
+                        pass
 
     def publish(self, topic: str, event: Any) -> None:
-        handlers = self._resolve_handlers(topic)
+        # Snapshot handlers under lock, execute outside lock
+        with self._lock:
+            handlers: list[Callable] = list(self._exact_handlers.get(topic, []))
+            for pattern, handler in self._wildcard_patterns:
+                if fnmatch.fnmatch(topic, pattern):
+                    handlers.append(handler)
+
         if not handlers:
             logger.debug("No handlers for topic '%s'", topic)
             return
@@ -77,20 +108,16 @@ class MessageBus(IMessageBus):
     def send(self, target: str, message: Any) -> None:
         self.publish(target, message)
 
-    def _resolve_handlers(self, topic: str) -> list[Callable]:
-        """Resolve handlers for a topic, including wildcard matches."""
-        handlers: list[Callable] = []
-        for pattern, pattern_handlers in self._handlers.items():
-            if pattern == topic or ("*" in pattern and fnmatch.fnmatch(topic, pattern)):
-                handlers.extend(pattern_handlers)
-        return handlers
-
     @property
     def topics(self) -> list[str]:
         """Return all registered topics (for testing/debugging)."""
-        return list(self._handlers.keys())
+        with self._lock:
+            exact = list(self._exact_handlers.keys())
+            wildcard = list({p for p, _ in self._wildcard_patterns})
+            return exact + wildcard
 
 
 # Backward-compatible aliases
-BacktestMessageBus = MessageBus
-LiveMessageBus = MessageBus
+MessageBus = SyncMessageBus
+LiveMessageBus = SyncMessageBus
+BacktestMessageBus = SyncMessageBus

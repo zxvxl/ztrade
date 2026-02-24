@@ -189,6 +189,74 @@ class Cache:
             self._candles[key] = deque(maxlen=MAX_CANDLE_BARS)
         self._candles[key].extend(candles)
 
+    # ---- State recovery ----
+
+    def recover_from_redis(self, exchange: str) -> dict[str, Any]:
+        """Recover L1 state from Redis (L2) after restart.
+
+        Scans position/order keys and loads account hash.
+        Returns count statistics: {"positions": n, "orders": n, "account": bool}.
+        """
+        if self._redis is None:
+            return {"positions": 0, "orders": 0, "account": False}
+
+        pos_count = 0
+        order_count = 0
+        account_loaded = False
+
+        # Positions
+        cursor = 0
+        prefix = f"state:{exchange}:position:*"
+        while True:
+            cursor, keys = self._redis.scan(cursor=cursor, match=prefix, count=100)
+            for key in keys:
+                data = self._redis.hgetall(key)
+                if data:
+                    # Extract position_id from key: state:{exchange}:position:{id}
+                    position_id = key if isinstance(key, str) else key.decode()
+                    position_id = position_id.split(":", 3)[3]
+                    # Decode bytes if needed
+                    decoded = {
+                        (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v)
+                        for k, v in data.items()
+                    }
+                    self._positions[position_id] = decoded
+                    pos_count += 1
+            if cursor == 0:
+                break
+
+        # Orders
+        cursor = 0
+        prefix = f"state:{exchange}:order:*"
+        while True:
+            cursor, keys = self._redis.scan(cursor=cursor, match=prefix, count=100)
+            for key in keys:
+                data = self._redis.hgetall(key)
+                if data:
+                    client_order_id = key if isinstance(key, str) else key.decode()
+                    client_order_id = client_order_id.split(":", 3)[3]
+                    decoded = {
+                        (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v)
+                        for k, v in data.items()
+                    }
+                    self._orders[client_order_id] = decoded
+                    order_count += 1
+            if cursor == 0:
+                break
+
+        # Account
+        acct_key = f"state:{exchange}:account"
+        data = self._redis.hgetall(acct_key)
+        if data:
+            decoded = {
+                (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v)
+                for k, v in data.items()
+            }
+            self._account.update(decoded)
+            account_loaded = True
+
+        return {"positions": pos_count, "orders": order_count, "account": account_loaded}
+
     # ---- Internal helpers ----
 
     def _sync_to_redis(self, key: str, value: Any) -> None:

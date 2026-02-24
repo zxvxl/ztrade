@@ -104,7 +104,10 @@ def list_trades(exchange: str, limit: int = 20):
     positions: dict[str, Any] = {}
 
     # Active (open) positions from portfolio
-    active = getattr(portfolio, "_positions", {})
+    if hasattr(portfolio, "get_all_positions"):
+        active = portfolio.get_all_positions()
+    else:
+        active = {}
     positions.update(active)
 
     # Closed positions from cache

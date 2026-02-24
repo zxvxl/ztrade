@@ -16,7 +16,7 @@ def _positions_from_node(node) -> list[PositionOut]:
     if portfolio is None:
         return []
     out = []
-    for key, pos in getattr(portfolio, "_positions", {}).items():
+    for key, pos in (portfolio.get_all_positions() if hasattr(portfolio, "get_all_positions") else {}).items():
         strategy_id, instrument_id = key.split(":", 1)
         unrealized = Decimal("0")
         # Try to get last price from cache

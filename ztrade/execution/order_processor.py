@@ -40,8 +40,6 @@ class OrderProcessor:
     def __init__(self, cache: Cache, bus: IMessageBus) -> None:
         self._cache = cache
         self._bus = bus
-        # In-memory index: client_order_id → Order (mirrors cache)
-        self._orders: dict[str, Order] = {}
         # Deduplicate by event_id
         self._seen_event_ids: set[str] = set()
 
@@ -61,23 +59,23 @@ class OrderProcessor:
         # Idempotency guard
         if event.event_id in self._seen_event_ids:
             logger.debug("Duplicate event_id=%s ignored", event.event_id)
-            return self._orders.get(event.client_order_id)
+            return self._cache.get_order(event.client_order_id)
         self._seen_event_ids.add(event.event_id)
 
         coid = event.client_order_id
 
         if isinstance(event, OrderInitialized):
-            if coid in self._orders:
+            existing = self._cache.get_order(coid)
+            if existing is not None:
                 logger.warning(
                     "Order %s already exists; OrderInitialized ignored", coid
                 )
-                return self._orders[coid]
+                return existing
             order = Order(event)
-            self._orders[coid] = order
             self._cache.add_order(coid, order)
             logger.debug("Order %s initialized (strategy=%s)", coid, order.strategy_id)
         else:
-            order = self._orders.get(coid)
+            order = self._cache.get_order(coid)
             if order is None:
                 raise ValueError(
                     f"OrderProcessor: order {coid!r} not found for event "
@@ -104,7 +102,7 @@ class OrderProcessor:
         return order
 
     def get_order(self, client_order_id: str) -> Optional[Order]:
-        return self._orders.get(client_order_id)
+        return self._cache.get_order(client_order_id)
 
     def get_all_orders(self) -> dict[str, Order]:
-        return dict(self._orders)
+        return self._cache.get_all_orders()

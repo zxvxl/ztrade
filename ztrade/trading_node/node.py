@@ -177,6 +177,16 @@ class TradingNode:
                 redis_client=self._redis
             )
             logger.info("[Stage 2] Redis connected")
+
+            # Recover cached state from Redis after reconnect
+            from ztrade.infra.cache import Cache
+            if self._cache is None:
+                self._cache = Cache(exchange=self._exchange, redis_client=self._redis)
+            stats = self._cache.recover_from_redis(self._exchange)
+            logger.info(
+                "[Stage 2] State recovered from Redis: positions=%d, orders=%d, account=%s",
+                stats["positions"], stats["orders"], stats["account"],
+            )
         else:
             self._state_manager = NullStateManager()
             logger.info("[Stage 2] Redis not configured — NullStateManager")
