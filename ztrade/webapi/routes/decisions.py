@@ -546,6 +546,7 @@ def list_risk_interceptions(
     
     返回被拒绝或削减的信号列表，用于风控拦截明细视图。
     """
+    import json
     store = get_decision_store()
     
     # 默认查询最近24小时
@@ -569,7 +570,7 @@ def list_risk_interceptions(
     
     results = []
     for row in cursor:
-        triggered_rules = store._from_json(row[3]) if row[3] else []
+        triggered_rules = json.loads(row[3]) if row[3] else []
         
         # 如果指定了规则ID，过滤
         if rule_id and rule_id not in triggered_rules:
