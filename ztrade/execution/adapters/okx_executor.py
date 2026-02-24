@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import logging
+import urllib.error
 import urllib.request
 from typing import Any
 
@@ -50,8 +51,8 @@ class OKXExecutor:
 
     # ── IExecutor interface ─────────────────────────────────────────────────
 
-    def submit_order(self, order) -> dict[str, Any]:
-        """Submit a limit order to OKX. Returns the exchange response dict."""
+    def submit_order(self, order) -> None:
+        """Submit a limit order to OKX."""
         # OKX side: "buy" / "sell" (lowercase)
         side = order.side.value.lower() if hasattr(order.side, "value") else str(order.side).lower()
 
@@ -68,16 +69,16 @@ class OKXExecutor:
             "OKX submit_order: %s %s %s @ %s (id=%s)",
             side, order.instrument_id, order.quantity, order.price, order.client_order_id,
         )
-        return self._signed_post("/api/v5/trade/order", body)
+        self._signed_post("/api/v5/trade/order", body)
 
-    def cancel_order(self, symbol: str, client_order_id: str) -> dict[str, Any]:
+    def cancel_order(self, symbol: str, client_order_id: str) -> None:
         """Cancel an open order by client order ID."""
         body = {
             "instId":  symbol,
             "clOrdId": client_order_id,
         }
         logger.info("OKX cancel_order: %s on %s", client_order_id, symbol)
-        return self._signed_post("/api/v5/trade/cancel-order", body)
+        self._signed_post("/api/v5/trade/cancel-order", body)
 
     # ── Internal helpers ────────────────────────────────────────────────────
 
@@ -117,10 +118,15 @@ class OKXExecutor:
             method="POST",
             headers=headers,
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            result = json.loads(resp.read())
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                result = json.loads(resp.read())
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"OKX network error on {path}: {e}") from e
 
         # OKX wraps response: {"code": "0", "data": [...]}
-        if result.get("code") != "0":
-            logger.error("OKX API error: %s", result)
+        code = result.get("code", "")
+        if code != "0":
+            msg = result.get("msg", "unknown error")
+            raise RuntimeError(f"OKX API error {code}: {msg}")
         return result

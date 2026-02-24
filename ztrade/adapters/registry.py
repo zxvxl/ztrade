@@ -197,13 +197,6 @@ def _auto_register(registry: AdapterRegistry) -> None:
     except ImportError:
         logger.debug("Binance MD adapter not available")
 
-    # ── Bybit（占位符，待实现适配器后自动生效）────────────────────────────────
-    # try:
-    #     from ztrade.execution.adapters.bybit_executor import BybitExecutor
-    #     registry.register_executor("bybit", lambda cfg: BybitExecutor(...))
-    # except ImportError:
-    #     pass
-
     logger.info(
         "Adapter registry ready — executors: %s | MD adapters: %s",
         registry.registered_executors,

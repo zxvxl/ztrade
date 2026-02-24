@@ -33,11 +33,6 @@ class TradingConfig(BaseModel):
     binance_api_key: Optional[str] = None
     binance_api_secret: Optional[str] = None
 
-    # ── Bybit credentials (future) ────────────────────────────────────────────
-    bybit_api_key: Optional[str] = None
-    bybit_api_secret: Optional[str] = None
-    bybit_passphrase: Optional[str] = None
-
     # ── AI layer ──────────────────────────────────────────────────────────────
     anthropic_api_key: Optional[str] = None
     telegram_token: Optional[str] = None
@@ -55,7 +50,7 @@ class TradingConfig(BaseModel):
     @field_validator("exchange")
     @classmethod
     def validate_exchange(cls, v: str) -> str:
-        supported = {"okx", "binance", "bybit"}
+        supported = {"okx", "binance"}
         if v.lower() not in supported:
             raise ValueError(f"exchange must be one of {supported}, got {v!r}")
         return v.lower()
@@ -93,10 +88,6 @@ class TradingConfig(BaseModel):
             # Binance
             binance_api_key=os.getenv("BINANCE_API_KEY"),
             binance_api_secret=os.getenv("BINANCE_API_SECRET"),
-            # Bybit
-            bybit_api_key=os.getenv("BYBIT_API_KEY"),
-            bybit_api_secret=os.getenv("BYBIT_API_SECRET"),
-            bybit_passphrase=os.getenv("BYBIT_PASSPHRASE"),
             # AI
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),
             telegram_token=os.getenv("TELEGRAM_TOKEN"),
@@ -122,10 +113,6 @@ class TradingConfig(BaseModel):
             # Binance
             "binance_api_key":    self.binance_api_key,
             "binance_api_secret": self.binance_api_secret,
-            # Bybit
-            "bybit_api_key":    self.bybit_api_key,
-            "bybit_api_secret": self.bybit_api_secret,
-            "bybit_passphrase": self.bybit_passphrase,
             # AI
             "anthropic_api_key": self.anthropic_api_key,
             "telegram_token":    self.telegram_token,

@@ -167,8 +167,7 @@ class TestBinanceExecutor:
         order = _mock_order()
         mock_resp = _mock_urlopen_response({"orderId": 123, "status": "NEW"})
         with patch("urllib.request.urlopen", return_value=mock_resp) as mock_open:
-            result = ex.submit_order(order)
-        assert result == {"orderId": 123, "status": "NEW"}
+            ex.submit_order(order)
         req = mock_open.call_args[0][0]
         body = urllib.parse.parse_qs(req.data.decode())
         assert body["symbol"][0] == "BTCUSDT"
@@ -182,10 +181,9 @@ class TestBinanceExecutor:
         ex = BinanceExecutor("key", "secret")
         mock_resp = _mock_urlopen_response({"status": "CANCELED"})
         with patch("urllib.request.urlopen", return_value=mock_resp) as mock_open:
-            result = ex.cancel_order("BTCUSDT", "my-order-id")
+            ex.cancel_order("BTCUSDT", "my-order-id")
         req = mock_open.call_args[0][0]
         assert "origClientOrderId=my-order-id" in req.full_url
-        assert result == {"status": "CANCELED"}
 
     def test_submit_order_uses_correct_endpoint(self):
         """submit_order POSTs to /api/v3/order."""

@@ -21,6 +21,7 @@ import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Optional
 
+from ztrade.backtest.fee_model import BaseFeeModel, MakerTakerFeeModel
 from ztrade.core.entities.order import Order, OrderStatus
 from ztrade.core.events.order import OrderAccepted, OrderCanceled, OrderFilled, OrderSubmitted
 from ztrade.core.interfaces import IClock, IExecutor
@@ -47,6 +48,7 @@ class PaperExecutor(IExecutor):
     Args:
         clock:   IClock instance.
         cache:   Cache instance (for reading last prices).
+        fee_model: Fee model for commission calculation (default MakerTakerFeeModel).
         slippage_pct: Simulated taker slippage (default 0.05%).
         connection_manager: Optional connection health tracker.
     """
@@ -55,11 +57,13 @@ class PaperExecutor(IExecutor):
         self,
         clock: IClock,
         cache: Cache,
+        fee_model: Optional[BaseFeeModel] = None,
         slippage_pct: Decimal = _FILL_SLIPPAGE_PCT,
         connection_manager: Optional[Any] = None,
     ) -> None:
         self._clock = clock
         self._cache = cache
+        self._fee_model = fee_model or MakerTakerFeeModel()
         self._slippage = slippage_pct
         self._cm = connection_manager
         self._processor: Optional[OrderProcessor] = None
@@ -76,7 +80,8 @@ class PaperExecutor(IExecutor):
 
     def submit_order(self, order: Order) -> None:
         """Simulate order submission — immediately accepted."""
-        assert self._processor is not None, "OrderProcessor not set. Call set_processor() first."
+        if self._processor is None:
+            raise RuntimeError("OrderProcessor not set. Call set_processor() first.")
         ts = self._clock.timestamp_ms()
 
         # Process OrderSubmitted through OrderProcessor
@@ -194,7 +199,7 @@ class PaperExecutor(IExecutor):
                 return
 
         ts = self._clock.timestamp_ms()
-        commission = fill_px * order.quantity * Decimal("0.0004")  # 0.04% taker fee
+        commission = self._fee_model.commission(order, order.quantity, fill_px)
 
         filled = OrderFilled(
             event_id=str(uuid.uuid4()),

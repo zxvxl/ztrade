@@ -83,6 +83,7 @@ class Portfolio:
             return Decimal(0)
         candles = self._cache.get_candles(instrument_id, "1m", n=1)
         if not candles:
+            logger.warning("No candles for %s:1m, unrealized PnL unavailable", instrument_id)
             return Decimal(0)
         return pos.calc_unrealized_pnl(candles[-1].close)
 

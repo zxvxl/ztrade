@@ -115,6 +115,7 @@ class TradingNode:
             self._stage2_connect_redis()
             self._stage3_connect_exchange()
             self._stage4_init_engines()
+            self._restore_positions()
             self._stage5_ready()
         except Exception:
             self._transition(NodeState.FAILED)
@@ -369,6 +370,74 @@ class TradingNode:
                     "[Stage 4] Registered strategy %s for %s",
                     strategy.strategy_id, symbol,
                 )
+
+    def _restore_positions(self) -> None:
+        """Notify engines about positions recovered from Redis.
+
+        After restart, cache may contain open positions loaded from Redis,
+        but downstream engines (RiskEngine, ProtectionEngine) are unaware.
+        This publishes PositionOpened events so they can update their state.
+        """
+        import uuid
+        from decimal import Decimal
+        from ztrade.core.events.position import PositionOpened
+
+        all_positions = self._cache.get_all_positions()
+        restored = 0
+        for key, pos in all_positions.items():
+            # Position can be a Position object or a dict (from Redis recovery)
+            is_closed = getattr(pos, "is_closed", None)
+            if is_closed is None:
+                is_closed = pos.get("is_closed", "False") if isinstance(pos, dict) else False
+                if isinstance(is_closed, str):
+                    is_closed = is_closed.lower() == "true"
+            if is_closed:
+                continue
+
+            # Extract fields — handle both Position objects and dicts
+            if isinstance(pos, dict):
+                instrument_id = pos.get("instrument_id", "")
+                strategy_id = pos.get("strategy_id", "")
+                side = pos.get("side", "LONG")
+                quantity = pos.get("quantity", "0")
+                avg_entry = pos.get("avg_entry_price", "0")
+                position_id = pos.get("position_id", key)
+            else:
+                instrument_id = getattr(pos, "instrument_id", "")
+                strategy_id = getattr(pos, "strategy_id", "")
+                side = getattr(pos, "side", "LONG")
+                if hasattr(side, "value"):
+                    side = side.value
+                quantity = getattr(pos, "quantity", 0)
+                avg_entry = getattr(pos, "avg_entry_price", 0)
+                position_id = getattr(pos, "position_id", key)
+
+            if not instrument_id:
+                continue
+
+            ts = self._clock.timestamp_ms()
+            event = PositionOpened(
+                event_id=str(uuid.uuid4()),
+                position_id=position_id,
+                instrument_id=instrument_id,
+                strategy_id=strategy_id,
+                ts_event=ts,
+                ts_init=ts,
+                side=str(side),
+                quantity=Decimal(str(quantity)),
+                avg_entry_price=Decimal(str(avg_entry)),
+            )
+            self._bus.publish(f"events.position.{strategy_id}", event)
+            restored += 1
+
+        if restored:
+            logger.warning(
+                "[Restore] %d open positions restored from Redis "
+                "(UNPROTECTED — manual review required)",
+                restored,
+            )
+        else:
+            logger.info("[Restore] No open positions to restore")
 
     def _stage5_ready(self) -> None:
         """Stage 5: publish SystemReadyEvent, start heartbeat + cmd threads."""

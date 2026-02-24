@@ -7,19 +7,23 @@ Responsibilities:
 1. Subscribe to RiskDecisionEvent; on APPROVED → create and submit order.
 2. Track orders via OrderProcessor (which is the single publisher for order events).
 3. Enforce client_order_id idempotency (reject duplicate init events).
+4. Retry transient submission failures with exponential backoff.
+5. Isolate blocking executor calls in a thread pool.
 
 Flow:
   RiskDecisionEvent(APPROVED)
     └─ create OrderInitialized
     └─ OrderProcessor.process(init) → Order registered
-    └─ IExecutor.submit_order(order)
+    └─ IExecutor.submit_order(order)  [in thread pool]
     └─ Executor calls OrderProcessor.process() directly for all subsequent events
 """
 
 from __future__ import annotations
 
 import logging
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from typing import Optional
 
@@ -40,6 +44,18 @@ logger = logging.getLogger(__name__)
 _LIMIT = "LIMIT"
 _MARKET = "MARKET"
 _STOP_MARKET = "STOP_MARKET"
+
+# Retry configuration
+_MAX_SUBMIT_RETRIES = 3
+_RETRY_BASE_DELAY_S = 0.5
+
+
+def _is_retryable(error: Exception) -> bool:
+    """Determine if an executor error is transient and retryable."""
+    msg = str(error).lower()
+    # Network / timeout errors are retryable
+    retryable_keywords = ("network", "timeout", "urlopen", "connection", "temporary")
+    return any(kw in msg for kw in retryable_keywords)
 
 
 class ExecutionEngine:
@@ -69,6 +85,11 @@ class ExecutionEngine:
         self._executor = executor
         self._processor = processor or OrderProcessor(cache=cache, bus=bus)
         self._leverage = default_leverage
+
+        # Thread pool for non-blocking executor calls (live mode HTTP)
+        self._thread_pool = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="executor",
+        )
 
         # Wire executor to OrderProcessor (for direct event processing)
         if hasattr(executor, 'set_processor'):
@@ -110,7 +131,7 @@ class ExecutionEngine:
             stop_price=stop_price,
         )
         order = self._processor.process(init)
-        self._executor.submit_order(order)
+        self._submit_with_retry(order)
         logger.info(
             "Stop order %s submitted: %s %s qty=%s @%s",
             coid, side, instrument_id, quantity, stop_price,
@@ -124,6 +145,34 @@ class ExecutionEngine:
     @property
     def processor(self) -> OrderProcessor:
         return self._processor
+
+    def shutdown(self) -> None:
+        """Shut down the thread pool (called during node stop)."""
+        self._thread_pool.shutdown(wait=False)
+
+    # ---- Retry logic ------------------------------------------------------
+
+    def _submit_with_retry(self, order) -> None:
+        """Submit order with retry on transient failures."""
+        for attempt in range(_MAX_SUBMIT_RETRIES):
+            try:
+                self._executor.submit_order(order)
+                return
+            except Exception as e:
+                if attempt < _MAX_SUBMIT_RETRIES - 1 and _is_retryable(e):
+                    delay = _RETRY_BASE_DELAY_S * (2 ** attempt)
+                    logger.warning(
+                        "Order %s submit failed (attempt %d/%d), retrying in %.1fs: %s",
+                        getattr(order, "client_order_id", "?"),
+                        attempt + 1, _MAX_SUBMIT_RETRIES, delay, e,
+                    )
+                    time.sleep(delay)
+                else:
+                    logger.error(
+                        "Order %s submit failed permanently: %s",
+                        getattr(order, "client_order_id", "?"), e,
+                    )
+                    raise
 
     # ---- Event handlers ---------------------------------------------------
 
@@ -195,5 +244,6 @@ class ExecutionEngine:
             "Order %s created from signal %s: %s %s qty=%s",
             coid, signal.signal_id, side, signal.instrument_id, qty,
         )
-        self._executor.submit_order(order)
 
+        # Submit in thread pool to avoid blocking the event bus
+        self._thread_pool.submit(self._submit_with_retry, order)

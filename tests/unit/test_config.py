@@ -33,10 +33,14 @@ class TestTradingConfig:
 
     def test_from_yaml(self, tmp_path):
         yaml_file = tmp_path / "config.yaml"
-        yaml_file.write_text("exchange: bybit\nmode: paper\nsymbols:\n  - BTCUSDT\n")
+        yaml_file.write_text("exchange: binance\nmode: paper\nsymbols:\n  - BTCUSDT\n")
         cfg = TradingConfig.from_yaml(str(yaml_file))
-        assert cfg.exchange == "bybit"
+        assert cfg.exchange == "binance"
         assert cfg.symbols == ["BTCUSDT"]
+
+    def test_bybit_exchange_rejected(self):
+        with pytest.raises(Exception, match="exchange must be one of"):
+            TradingConfig(exchange="bybit")
 
     def test_symbols_default_empty(self):
         cfg = TradingConfig()

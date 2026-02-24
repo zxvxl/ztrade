@@ -7,9 +7,13 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
+import logging
+
 from fastapi import APIRouter, HTTPException
 
 from ztrade.webapi import deps
+
+logger = logging.getLogger(__name__)
 from ztrade.webapi.schemas import TradeRecord
 
 router = APIRouter(prefix="/trades", tags=["trades"])
@@ -124,8 +128,8 @@ def list_trades(exchange: str, limit: int = 20):
                     # Only add if not already in active (don't overwrite open positions)
                     if cache_key not in positions:
                         positions[cache_key] = pos
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("Failed to read closed positions from cache: %s", e)
 
     if not positions:
         return []
@@ -136,8 +140,8 @@ def list_trades(exchange: str, limit: int = 20):
     if ai_engine is not None:
         try:
             audit_entries = ai_engine._audit.recent(n=100)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("Failed to fetch AI audit entries: %s", e)
 
     # Build trade records
     records: list[TradeRecord] = []
@@ -145,8 +149,8 @@ def list_trades(exchange: str, limit: int = 20):
         try:
             record = _build_trade_record(key, pos, audit_entries)
             records.append(record)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Failed to build trade record for %s: %s", key, e)
 
     # Sort: closed first (most recently closed), then open positions
     records.sort(key=lambda r: (r.is_open, r.open_time), reverse=True)
