@@ -30,7 +30,7 @@ async function api(method, path, body) {
   return res.json();
 }
 
-const get  = (path)       => api('GET', path);
+const get = (path) => api('GET', path);
 const post = (path, body) => api('POST', path, body);
 
 // ── ECharts helpers ────────────────────────────────────────────────────────
@@ -38,7 +38,7 @@ const post = (path, body) => api('POST', path, body);
 function makeEquityChart(el, curve) {
   if (!el || !window.echarts) return;
   const chart = echarts.init(el, 'dark');
-  const times  = curve.map(([ts]) => new Date(ts).toLocaleDateString());
+  const times = curve.map(([ts]) => new Date(ts).toLocaleDateString());
   const values = curve.map(([, v]) => (+v).toFixed(2));
   chart.setOption({
     backgroundColor: 'transparent',
@@ -229,7 +229,7 @@ createApp({
         window._ztrade_app = this;
         await this.fetchAll();
         this.connectWS();
-      } catch(e) {
+      } catch (e) {
         localStorage.removeItem('ztrade_api_key');
         this.loginError = e.message.includes('Unauthorized') ? 'API Key 错误' : ('连接失败: ' + e.message);
       }
@@ -379,7 +379,7 @@ createApp({
     handleWsMsg(msg) {
       if (msg.type === 'snapshot') {
         const d = msg.data;
-        if (d.nodes)     this.nodes     = d.nodes;
+        if (d.nodes) this.nodes = d.nodes;
         if (d.positions) this.positions = d.positions;
         if (d.portfolio) this.portfolio = { ...this.portfolio, ...d.portfolio };
       } else if (msg.type === 'event') {
@@ -440,12 +440,12 @@ createApp({
         const status = await get(`/ai/${ex}/status`);
         this.aiStatus = status;
         this.aiDecisions = status.recent_decisions || [];
-      } catch(e) {
+      } catch (e) {
         console.warn('AI status load failed:', e);
       }
       try {
         this.aiAuditLog = await get(`/ai/${ex}/audit?n=20`);
-      } catch(e) {
+      } catch (e) {
         console.warn('AI audit load failed:', e);
       }
     },
@@ -455,7 +455,7 @@ createApp({
       try {
         await post(`/ai/${ex}/action/${actionId}`, { approve: true, reason: '' });
         await this.loadAI();
-      } catch(e) {
+      } catch (e) {
         this.addLog('ERROR', `Approve action failed: ${e.message}`);
       }
     },
@@ -466,7 +466,7 @@ createApp({
       try {
         await post(`/ai/${ex}/action/${actionId}`, { approve: false, reason });
         await this.loadAI();
-      } catch(e) {
+      } catch (e) {
         this.addLog('ERROR', `Reject action failed: ${e.message}`);
       }
     },
@@ -484,7 +484,7 @@ createApp({
         this.runtimeConfig = data;
         // Initialize editable values from current params
         this.configEdits = { ...data.params };
-      } catch(e) {
+      } catch (e) {
         this.addLog('WARN', `Config load failed: ${e.message}`);
       }
     },
@@ -503,7 +503,7 @@ createApp({
         this.runtimeConfig = data;
         this.configEdits = { ...data.params };
         this.addLog('INFO', `${ex}: 风控参数已更新`);
-      } catch(e) {
+      } catch (e) {
         this.addLog('ERROR', `Config save failed: ${e.message}`);
       } finally {
         this.configSaving = false;
@@ -518,7 +518,7 @@ createApp({
         this.runtimeConfig = data;
         this.configEdits = { ...data.params };
         this.addLog('INFO', `${ex}: 风控参数已重置为默认值`);
-      } catch(e) {
+      } catch (e) {
         this.addLog('ERROR', `Config reset failed: ${e.message}`);
       }
     },
@@ -557,7 +557,7 @@ createApp({
       if (!ex) return;
       try {
         this.trades = await get(`/trades/${ex}?limit=50`);
-      } catch(e) {
+      } catch (e) {
         this.addLog('WARN', `Trades load failed: ${e.message}`);
       }
     },
@@ -580,6 +580,82 @@ createApp({
       if (!s) return '—';
       try { return new Date(s).toLocaleString('zh-CN', { hour12: false }); }
       catch { return s; }
+    },
+
+    // ── Audit log formatters ────────────────────────────────────────────────
+    auditEventLabel(eventType) {
+      const map = {
+        anomaly_detected: '异常检测',
+        recommendation_received: 'AI 建议',
+        action_executed: '动作执行',
+        action_rejected: '动作拒绝',
+        action_auto_approved: '自动批准',
+        action_expired: '动作超时',
+      };
+      return map[eventType] || eventType;
+    },
+
+    auditEventIcon(eventType) {
+      const map = {
+        anomaly_detected: '🔍',
+        recommendation_received: '💡',
+        action_executed: '⚡',
+        action_rejected: '❌',
+        action_auto_approved: '✅',
+        action_expired: '⏰',
+      };
+      return map[eventType] || '📋';
+    },
+
+    auditEventColor(eventType) {
+      const map = {
+        anomaly_detected: '#ffa502',
+        recommendation_received: '#3b82f6',
+        action_executed: '#00d4aa',
+        action_rejected: '#ff4757',
+        action_auto_approved: '#00d4aa',
+        action_expired: '#8892a4',
+      };
+      return map[eventType] || 'var(--text-secondary)';
+    },
+
+    auditSummary(entry) {
+      const d = entry.data || {};
+      const t = entry.event_type;
+      if (t === 'anomaly_detected') {
+        const typeLabels = {
+          high_rejection_rate: '信号拒绝率过高',
+          max_drawdown_breach: '最大回撤突破',
+          position_limit_breach: '持仓超限',
+          consecutive_losses: '连续亏损',
+        };
+        const label = typeLabels[d.anomaly_type] || d.anomaly_type;
+        const sev = ['', '低', '中', '高'][d.severity] || d.severity;
+        const detail = d.data || {};
+        let extra = '';
+        if (detail.rate != null) extra = `  |  比率: ${(detail.rate * 100).toFixed(0)}%`;
+        if (detail.drawdown != null) extra = `  |  回撤: ${(detail.drawdown * 100).toFixed(1)}%`;
+        return `${label}  ·  严重度: ${sev}${extra}`;
+      }
+      if (t === 'recommendation_received') {
+        const tierLabels = { 1: '自动执行', 2: '通知后执行', 3: '需审批' };
+        return `${d.action_type || '—'}  ·  层级: T${d.tier} (${tierLabels[d.tier] || d.tier})  ·  ${d.reasoning || ''}`;
+      }
+      if (t === 'action_executed') {
+        const tierLabels = { 1: '自动', 2: '通知', 3: '审批' };
+        return `${d.action_type || '—'} [${d.action_id || '—'}]  ·  T${d.tier} ${tierLabels[d.tier] || ''}  ✓ 已执行`;
+      }
+      if (t === 'action_rejected') {
+        return `[${d.action_id || '—'}]  拒绝原因: ${d.reason || '手动'}`;
+      }
+      if (t === 'action_auto_approved') {
+        return `[${d.action_id || '—'}]  超时自动批准`;
+      }
+      if (t === 'action_expired') {
+        return `[${d.action_id || '—'}]  超时自动拒绝`;
+      }
+      // Fallback: pretty key-value pairs
+      return Object.entries(d).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('  ·  ');
     },
 
     tradeSummary() {
@@ -1347,15 +1423,20 @@ createApp({
           <div class="panel-header">审计日志（最近 20 条）</div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>时间</th><th>事件</th><th>摘要</th></tr></thead>
+              <thead><tr><th style="width:100px">时间</th><th style="width:120px">事件</th><th>摘要</th></tr></thead>
               <tbody>
                 <tr v-for="(entry, idx) in aiAuditLog" :key="idx">
                   <td style="color:var(--text-muted);white-space:nowrap;font-size:0.85em">
-                    {{ entry.ts ? new Date(entry.ts * 1000).toLocaleTimeString() : '-' }}
+                    {{ entry.ts ? new Date(entry.ts).toLocaleTimeString('zh-CN', {hour12:false}) : '-' }}
                   </td>
-                  <td>{{ entry.event_type }}</td>
-                  <td style="color:var(--text-muted);font-size:0.8em;max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-                    {{ JSON.stringify(entry.data || {}).substring(0, 120) }}
+                  <td style="white-space:nowrap">
+                    <span :style="{color: auditEventColor(entry.event_type)}">
+                      {{ auditEventIcon(entry.event_type) }} {{ auditEventLabel(entry.event_type) }}
+                    </span>
+                  </td>
+                  <td style="color:var(--text-secondary);font-size:0.85em;max-width:500px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+                      :title="JSON.stringify(entry.data, null, 2)">
+                    {{ auditSummary(entry) }}
                   </td>
                 </tr>
                 <tr v-if="!aiAuditLog.length">

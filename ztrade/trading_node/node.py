@@ -87,6 +87,7 @@ class TradingNode:
         self._execution_engine = None
         self._connection_manager = None
         self._command_handler = None
+        self._protection_engine = None
         self._md_adapter = None       # OKX/live market data adapter
         self._runtime_config = None   # RuntimeConfig for hot-reload
 
@@ -291,6 +292,16 @@ class TradingNode:
             processor=order_processor,
         )
 
+        # Protection engine (dual-layer stop loss)
+        from ztrade.risk.protection_engine import ProtectionEngine
+        self._protection_engine = ProtectionEngine(
+            clock=self._clock,
+            bus=self._bus,
+            cache=self._cache,
+            execution_engine=self._execution_engine,
+        )
+        logger.info("[Stage 4] ProtectionEngine initialised")
+
         # Command handler
         self._command_handler = CommandHandler(
             exchange=self._exchange,
@@ -314,7 +325,38 @@ class TradingNode:
         except Exception:
             logger.warning("AIAutonomyEngine failed to initialise — AI layer disabled", exc_info=True)
 
+        self._register_strategies()
+
         logger.info("[Stage 4] All engines initialised")
+
+    def _register_strategies(self) -> None:
+        """Dynamically load and register strategies from config."""
+        import importlib
+        from decimal import Decimal
+
+        strategies_cfg = self._config.get("strategies", [])
+        symbols = self._config.get("symbols", [])
+
+        for entry in strategies_cfg:
+            cls_path = entry["class"]
+            params = dict(entry.get("params", {}))
+
+            # Convert stop_pct to Decimal if present
+            if "stop_pct" in params:
+                params["stop_pct"] = Decimal(str(params["stop_pct"]))
+
+            # Dynamic import
+            module_path, class_name = cls_path.rsplit(".", 1)
+            module = importlib.import_module(module_path)
+            cls = getattr(module, class_name)
+
+            for symbol in symbols:
+                strategy = cls(clock=self._clock, instrument_id=symbol, **params)
+                self._signal_engine.register_strategy(strategy)
+                logger.info(
+                    "[Stage 4] Registered strategy %s for %s",
+                    strategy.strategy_id, symbol,
+                )
 
     def _stage5_ready(self) -> None:
         """Stage 5: publish SystemReadyEvent, start heartbeat + cmd threads."""
@@ -456,6 +498,7 @@ class TradingNode:
         # Stop in reverse init order (AI layer first, then trading engines)
         for engine_name, engine in [
             ("ai_autonomy", self._ai_autonomy),
+            ("protection_engine", self._protection_engine),
             ("md_adapter", self._md_adapter),
             ("execution_engine", self._execution_engine),
             ("signal_engine", self._signal_engine),

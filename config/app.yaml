@@ -22,6 +22,12 @@ trading_nodes:
       - 1m
       - 5m
       - 15m
+    strategies:
+      - class: ztrade.signal.strategies.ma_cross.MACrossStrategy
+        params:
+          fast_period: 10
+          slow_period: 30
+          stop_pct: "0.02"
 
   # - exchange: okx
   #   enabled: false

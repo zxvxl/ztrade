@@ -22,7 +22,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Optional
 
 from ztrade.core.entities.order import Order, OrderStatus
-from ztrade.core.events.order import OrderAccepted, OrderFilled, OrderSubmitted
+from ztrade.core.events.order import OrderAccepted, OrderCanceled, OrderFilled, OrderSubmitted
 from ztrade.core.interfaces import IClock, IExecutor
 from ztrade.infra.cache import Cache
 
@@ -122,8 +122,20 @@ class PaperExecutor(IExecutor):
             logger.debug("PaperExecutor: queued %s for deferred fill", order.client_order_id)
 
     def cancel_order(self, client_order_id: str) -> None:
-        """Remove from pending queue; cancellation event handled by ExecutionEngine."""
-        self._pending.pop(client_order_id, None)
+        """Remove from pending queue and publish OrderCanceled event."""
+        order = self._pending.pop(client_order_id, None)
+        if order is None:
+            return
+        ts = self._clock.timestamp_ms()
+        canceled = OrderCanceled(
+            event_id=str(uuid.uuid4()),
+            client_order_id=order.client_order_id,
+            instrument_id=order.instrument_id,
+            strategy_id=order.strategy_id,
+            ts_event=ts,
+            ts_init=ts,
+        )
+        self._processor.process(canceled)
         logger.debug("PaperExecutor: canceled pending order %s", client_order_id)
 
     # ---- Candle-driven fill simulation ------------------------------------

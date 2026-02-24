@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 class TradingConfig(BaseModel):
@@ -13,6 +13,7 @@ class TradingConfig(BaseModel):
     mode: str = "paper"
     log_level: str = "INFO"
     symbols: list[str] = []
+    strategies: list[dict] = Field(default_factory=list)
 
     # ── Infrastructure ────────────────────────────────────────────────────────
     redis_url: Optional[str] = None
@@ -111,6 +112,7 @@ class TradingConfig(BaseModel):
         """
         return {
             "symbols":   self.symbols,
+            "strategies": self.strategies,
             "log_level": self.log_level,
             # OKX
             "okx_api_key":    self.okx_api_key,

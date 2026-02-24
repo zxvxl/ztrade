@@ -160,9 +160,12 @@ class RiskEngine:
 
         This is also callable directly (useful for testing).
         """
-        # EXIT signals always pass
-        if event.signal_type == SignalType.EXIT:
-            return self._approved(event, event.quantity_hint or Decimal(0))
+        # EXIT signals always pass — pass quantity_hint through (may be None/0;
+        # ExecutionEngine will resolve actual qty from the position cache)
+        st_value = event.signal_type.value if hasattr(event.signal_type, "value") else str(event.signal_type)
+        if st_value == "EXIT":
+            qty = event.quantity_hint if event.quantity_hint else Decimal(0)
+            return self._approved(event, qty)
 
         # HALTED blocks all opens
         if self._state == EngineState.HALTED:

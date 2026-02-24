@@ -112,7 +112,7 @@ class OKXMarketDataAdapter:
         self._ping_thread.start()
 
     def _on_message(self, ws, raw: str) -> None:
-        logger.info("OKX RAW: %s", raw)
+        logger.debug("OKX RAW: %s", raw)
         if self._cm:
             self._cm.on_market_message_received()
         if raw == "pong":

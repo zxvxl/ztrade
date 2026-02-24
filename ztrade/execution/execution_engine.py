@@ -134,20 +134,47 @@ class ExecutionEngine:
 
         signal = event.signal_event
         qty = event.adjusted_quantity
-        if qty <= 0:
-            logger.warning(
-                "Approved signal %s has zero quantity, skipping",
-                signal.signal_id,
-            )
-            return
 
-        # Map signal type to order side
-        if signal.signal_type == SignalType.LONG:
+        # Map signal type to order side (compare by .value to handle both
+        # entities.signal.SignalType and events.market.SignalType)
+        st_value = signal.signal_type.value if hasattr(signal.signal_type, "value") else str(signal.signal_type)
+        if st_value == "LONG":
             side = "BUY"
-        elif signal.signal_type == SignalType.SHORT:
+            if qty <= 0:
+                logger.warning(
+                    "Approved signal %s has zero quantity, skipping",
+                    signal.signal_id,
+                )
+                return
+        elif st_value == "SHORT":
             side = "SELL"
-        else:  # EXIT — determine side from current position (simplified: SELL)
-            side = "SELL"
+            if qty <= 0:
+                logger.warning(
+                    "Approved signal %s has zero quantity, skipping",
+                    signal.signal_id,
+                )
+                return
+        else:  # EXIT — determine side and qty from current position
+            positions = self._cache.get_all_positions()
+            pos_key = f"{signal.strategy_id}:{signal.instrument_id}"
+            pos = positions.get(pos_key)
+            if pos is None:
+                logger.warning(
+                    "EXIT signal for %s but no position found", signal.instrument_id
+                )
+                return
+            # Determine close direction from position side
+            pos_side = pos.get("side", "LONG") if isinstance(pos, dict) else getattr(pos, "side", "LONG")
+            if hasattr(pos_side, "value"):
+                pos_side = pos_side.value
+            side = "BUY" if pos_side == "SHORT" else "SELL"
+            # If qty is zero/unset, use position quantity
+            if qty <= 0:
+                pos_qty = pos.get("quantity", 0) if isinstance(pos, dict) else getattr(pos, "quantity", 0)
+                qty = Decimal(str(pos_qty))
+            if qty <= 0:
+                logger.warning("EXIT signal qty=0 after position lookup for %s", signal.instrument_id)
+                return
 
         coid = f"ORD-{uuid.uuid4().hex[:12]}"
         ts = self._clock.timestamp_ms()
