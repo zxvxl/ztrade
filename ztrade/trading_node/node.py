@@ -34,6 +34,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from ztrade.core.config import TradingConfig
+from ztrade.infra.log_config import setup_logging
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +165,7 @@ class TradingNode:
     def _stage1_load_config(self) -> None:
         """Stage 1: validate config, initialise logger level."""
         log_level = self._config.log_level.upper()
+        setup_logging(level=log_level, json_format=getattr(self._config, 'log_json', False))
         logging.getLogger("ztrade").setLevel(getattr(logging, log_level, logging.INFO))
         logger.info("[Stage 1] Config loaded (exchange=%s)", self._exchange)
 

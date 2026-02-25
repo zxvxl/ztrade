@@ -130,6 +130,14 @@ class IStateManager(ABC):
     def publish_event(self, exchange: str, event_type: str, data: dict) -> None:
         """Publish event via Redis Pub/Sub: PUBLISH pub:{exchange}:{event_type}."""
 
+    @abstractmethod
+    def sync_protection(self, exchange: str, position_id: str, data: dict) -> None:
+        """Persist a Protection record: HSET state:{exchange}:protection:{position_id}."""
+
+    @abstractmethod
+    def remove_protection(self, exchange: str, position_id: str) -> None:
+        """Delete a Protection record: DEL state:{exchange}:protection:{position_id}."""
+
 
 __all__ = [
     "IClock",

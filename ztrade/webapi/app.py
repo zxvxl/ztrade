@@ -24,7 +24,7 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from ztrade.webapi.auth import verify_api_key
@@ -82,6 +82,13 @@ if _STATIC_DIR.exists():
     @app.get("/admin/", include_in_schema=False)
     async def admin_index():
         return FileResponse(str(_STATIC_DIR / "index.html"))
+
+
+@app.get("/metrics", tags=["system"])
+def metrics():
+    from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+    from ztrade.infra.metrics import REGISTRY
+    return Response(generate_latest(REGISTRY), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get("/health", tags=["system"])

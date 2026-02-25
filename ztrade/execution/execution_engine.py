@@ -135,6 +135,7 @@ class ExecutionEngine:
         logger.info(
             "Stop order %s submitted: %s %s qty=%s @%s",
             coid, side, instrument_id, quantity, stop_price,
+            extra={"instrument_id": instrument_id, "client_order_id": coid},
         )
         return coid
 
@@ -243,6 +244,7 @@ class ExecutionEngine:
         logger.info(
             "Order %s created from signal %s: %s %s qty=%s",
             coid, signal.signal_id, side, signal.instrument_id, qty,
+            extra={"instrument_id": signal.instrument_id, "client_order_id": coid},
         )
 
         # Submit in thread pool to avoid blocking the event bus

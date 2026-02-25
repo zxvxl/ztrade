@@ -96,6 +96,49 @@ class RedisStateManager(IStateManager):
                 "Failed to publish event to channel '%s'", channel, exc_info=True
             )
 
+    def sync_protection(self, exchange: str, position_id: str, data: dict) -> None:
+        """Persist Protection record so it survives node restart."""
+        key = f"state:{exchange}:protection:{position_id}"
+        try:
+            self._redis.hset(key, mapping=self._str_values(data))
+        except Exception:
+            logger.error(
+                "Failed to sync protection %s to Redis", position_id, exc_info=True
+            )
+
+    def remove_protection(self, exchange: str, position_id: str) -> None:
+        """Delete Protection record when position is closed."""
+        key = f"state:{exchange}:protection:{position_id}"
+        try:
+            self._redis.delete(key)
+        except Exception:
+            logger.error(
+                "Failed to remove protection %s from Redis", position_id, exc_info=True
+            )
+
+    def recover_protections(self, exchange: str) -> list[dict]:
+        """Scan and return all persisted Protection records for this exchange."""
+        results: list[dict] = []
+        prefix = f"state:{exchange}:protection:*"
+        try:
+            cursor = 0
+            while True:
+                cursor, keys = self._redis.scan(cursor=cursor, match=prefix, count=100)
+                for key in keys:
+                    data = self._redis.hgetall(key)
+                    if data:
+                        decoded = {
+                            (k.decode() if isinstance(k, bytes) else k):
+                            (v.decode() if isinstance(v, bytes) else v)
+                            for k, v in data.items()
+                        }
+                        results.append(decoded)
+                if cursor == 0:
+                    break
+        except Exception:
+            logger.error("Failed to recover protections from Redis", exc_info=True)
+        return results
+
     @staticmethod
     def _get_symbol(position: Any) -> str:
         if hasattr(position, "instrument_id"):
@@ -136,4 +179,10 @@ class NullStateManager(IStateManager):
         pass
 
     def publish_event(self, exchange: str, event_type: str, data: Any) -> None:
+        pass
+
+    def sync_protection(self, exchange: str, position_id: str, data: dict) -> None:
+        pass
+
+    def remove_protection(self, exchange: str, position_id: str) -> None:
         pass

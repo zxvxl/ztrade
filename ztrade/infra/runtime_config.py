@@ -32,15 +32,26 @@ DEFAULTS: dict[str, float | int] = {
     "same_dir_exposure_pct": 50.0,      # R6: 同向暴露上限 %（default 50%）
 }
 
-# 参数范围校验（API 层使用）
+# Valid ranges for runtime parameters (min_exclusive, max_inclusive)
 PARAM_LIMITS: dict[str, tuple[float, float]] = {
-    "max_daily_loss_pct":       (0.1,  50.0),
-    "single_risk_pct":          (0.1,  20.0),
-    "max_symbol_position_pct":  (1.0,  100.0),
-    "symbol_daily_loss_pct":    (0.1,  20.0),
-    "max_margin_utilization":   (10.0, 100.0),
-    "same_dir_exposure_pct":    (1.0,  100.0),
+    "max_daily_loss_pct":       (0.0, 50.0),
+    "single_risk_pct":          (0.0, 20.0),
+    "max_symbol_position_pct":  (0.0, 100.0),
+    "symbol_daily_loss_pct":    (0.0, 30.0),
+    "max_margin_utilization":   (0.0, 100.0),
+    "same_dir_exposure_pct":    (0.0, 100.0),
 }
+
+
+def _validate_param(key: str, value: float) -> None:
+    """Raise ValueError if value is outside allowed range."""
+    if key not in PARAM_LIMITS:
+        return  # Unknown params pass through
+    lo, hi = PARAM_LIMITS[key]
+    if not (lo < value <= hi):
+        raise ValueError(
+            f"Parameter '{key}' value {value} is out of range ({lo}, {hi}]"
+        )
 
 
 class RuntimeConfig:
@@ -70,6 +81,7 @@ class RuntimeConfig:
             return self._store.get(key, default)
 
     def set(self, key: str, value: Any) -> None:
+        _validate_param(key, float(value))
         with self._lock:
             self._store[key] = value
             if self._redis is not None:
@@ -80,6 +92,9 @@ class RuntimeConfig:
 
     def update(self, params: dict[str, Any]) -> None:
         """Batch update multiple parameters."""
+        # Validate all params before updating any
+        for key, value in params.items():
+            _validate_param(key, float(value))
         for key, value in params.items():
             self.set(key, value)
 

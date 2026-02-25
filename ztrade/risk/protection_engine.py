@@ -270,6 +270,7 @@ class ProtectionEngine:
             logger.info(
                 "Stop order %s submitted for position %s @%s",
                 actual_coid, prot.position_id, prot.stop_price,
+                extra={"position_id": prot.position_id, "instrument_id": prot.instrument_id},
             )
         except Exception:
             logger.error(
@@ -309,6 +310,7 @@ class ProtectionEngine:
         logger.critical(
             "Stop loss escalated for position %s — local monitoring active",
             prot.position_id,
+            extra={"position_id": prot.position_id, "instrument_id": prot.instrument_id},
         )
 
     def _check_local_trigger(self, prot: Protection, last_price: Decimal) -> None:
