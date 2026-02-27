@@ -68,31 +68,56 @@ class TestRuntimeConfigRedis:
     def test_set_writes_to_redis(self):
         from unittest.mock import MagicMock
         mock_redis = MagicMock()
+        mock_redis.exists.return_value = False
         mock_redis.hgetall.return_value = {}
-        rt = RuntimeConfig(redis_client=mock_redis, exchange="test")
+        rt = RuntimeConfig(redis_client=mock_redis, node_id="test_paper")
         rt.set("max_daily_loss_pct", 4.0)
         mock_redis.hset.assert_called_with(
-            "ztrade:runtime_config:test", "max_daily_loss_pct", "4.0"
+            "config:test_paper:risk", "max_daily_loss_pct", "4.0"
         )
 
     def test_load_from_redis_on_init(self):
         from unittest.mock import MagicMock
         mock_redis = MagicMock()
+        mock_redis.exists.return_value = True
         mock_redis.hgetall.return_value = {
             b"max_daily_loss_pct": b"3.5",
             b"max_margin_utilization": b"70.0",
         }
-        rt = RuntimeConfig(redis_client=mock_redis, exchange="test")
+        rt = RuntimeConfig(redis_client=mock_redis, node_id="test_paper")
         assert rt.get("max_daily_loss_pct") == 3.5
         assert rt.get("max_margin_utilization") == 70.0
 
     def test_redis_failure_is_nonfatal(self):
         from unittest.mock import MagicMock
         mock_redis = MagicMock()
-        mock_redis.hgetall.side_effect = Exception("Redis down")
-        rt = RuntimeConfig(redis_client=mock_redis, exchange="test")
+        mock_redis.exists.side_effect = Exception("Redis down")
+        rt = RuntimeConfig(redis_client=mock_redis, node_id="test_paper")
         # Should still have defaults
         assert rt.get("max_daily_loss_pct") == DEFAULTS["max_daily_loss_pct"]
+
+    def test_legacy_exchange_kwarg_compat(self):
+        from unittest.mock import MagicMock
+        mock_redis = MagicMock()
+        mock_redis.exists.return_value = False
+        mock_redis.hgetall.return_value = {}
+        # Using legacy exchange= kwarg
+        rt = RuntimeConfig(redis_client=mock_redis, exchange="test")
+        assert rt._redis_key == "config:test:risk"
+
+    def test_migration_from_old_key(self):
+        from unittest.mock import MagicMock, call
+        mock_redis = MagicMock()
+        # New key does not exist, old key exists
+        mock_redis.exists.side_effect = lambda k: k == "ztrade:runtime_config:test"
+        mock_redis.hgetall.return_value = {
+            b"max_daily_loss_pct": b"3.0",
+        }
+        rt = RuntimeConfig(redis_client=mock_redis, node_id="test_paper")
+        # Should have migrated
+        assert rt.get("max_daily_loss_pct") == 3.0
+        mock_redis.hmset.assert_called_once()
+        mock_redis.delete.assert_called_with("ztrade:runtime_config:test")
 
 
 class TestRuntimeConfigConcurrency:
@@ -107,7 +132,7 @@ class TestRuntimeConfigConcurrency:
             except Exception as e:
                 errors.append(e)
 
-        threads = [threading.Thread(target=writer, args=(float(i),)) for i in range(5)]
+        threads = [threading.Thread(target=writer, args=(float(i + 1),)) for i in range(5)]
         for t in threads:
             t.start()
         for t in threads:

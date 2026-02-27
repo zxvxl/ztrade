@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from fastapi import HTTPException
 
+from ztrade.infra.cache import CacheKey
 from ztrade.webapi.schemas import ConnectionSnapshot, NodeStatus
 
 # ---------------------------------------------------------------------------
@@ -15,7 +16,7 @@ from ztrade.webapi.schemas import ConnectionSnapshot, NodeStatus
 # ---------------------------------------------------------------------------
 
 _redis_client: Optional[Any] = None
-_node_registry: dict[str, Any] = {}   # exchange -> TradingNode instance
+_node_registry: dict[str, Any] = {}   # node_id -> TradingNode instance
 
 
 def configure(redis_client: Optional[Any] = None, nodes: Optional[dict] = None) -> None:
@@ -27,12 +28,13 @@ def configure(redis_client: Optional[Any] = None, nodes: Optional[dict] = None) 
         _node_registry.update(nodes)
 
 
-def register_node(exchange: str, node: Any) -> None:
-    _node_registry[exchange] = node
+def register_node(node_id: str, node: Any) -> None:
+    """Register a node. key = node_id (e.g. 'binance_live')."""
+    _node_registry[node_id] = node
 
 
-def unregister_node(exchange: str) -> None:
-    _node_registry.pop(exchange, None)
+def unregister_node(node_id: str) -> None:
+    _node_registry.pop(node_id, None)
 
 
 # ---------------------------------------------------------------------------
@@ -51,10 +53,10 @@ def get_registry() -> dict[str, Any]:
 # State helpers
 # ---------------------------------------------------------------------------
 
-def _redis_node_status(redis, exchange: str) -> Optional[NodeStatus]:
-    """Read node state from Redis hash state:{exchange}."""
+def _redis_node_status(redis, node_id: str) -> Optional[NodeStatus]:
+    """Read node state from Redis hash state:{node_id}."""
     try:
-        key = f"state:{exchange}"
+        key = CacheKey.state(node_id)
         data = redis.hgetall(key)
         if not data:
             return None
@@ -71,6 +73,8 @@ def _redis_node_status(redis, exchange: str) -> Optional[NodeStatus]:
             private_ws=decoded.get("private_ws", "unknown"),
             redis=decoded.get("redis_conn", "unknown"),
         )
+        # Extract exchange from node_id for backward compat
+        exchange = node_id.rsplit("_", 1)[0] if "_" in node_id else node_id
         return NodeStatus(
             exchange=exchange,
             state=decoded.get("state", "UNKNOWN"),
@@ -87,7 +91,7 @@ def list_nodes() -> list[NodeStatus]:
     statuses: list[NodeStatus] = []
     redis = _redis_client
 
-    for exchange, node in _node_registry.items():
+    for node_id, node in _node_registry.items():
         conn_mgr = getattr(node, "_connection_manager", None)
         snap_data = conn_mgr.snapshot() if conn_mgr else {}
         snap = ConnectionSnapshot(
@@ -100,6 +104,8 @@ def list_nodes() -> list[NodeStatus]:
         symbols = getattr(node, "_symbols", None) or (
             getattr(node, "_config", {}).get("symbols", []) if hasattr(node, "_config") else []
         )
+        # Extract exchange from node_id
+        exchange = node_id.rsplit("_", 1)[0] if "_" in node_id else node_id
         statuses.append(NodeStatus(
             exchange=exchange,
             state=node.state.value,
@@ -112,36 +118,52 @@ def list_nodes() -> list[NodeStatus]:
     # Also read any nodes known only via Redis
     if redis:
         try:
-            known = {s.exchange for s in statuses}
+            known_ids = set(_node_registry.keys())
             for key in redis.scan_iter("state:*"):
                 key_str = key.decode() if isinstance(key, bytes) else key
-                exch = key_str.split(":", 1)[1]
-                if ":" not in exch and exch not in known:
-                    ns = _redis_node_status(redis, exch)
-                    if ns:
-                        statuses.append(ns)
+                # key format: state:{node_id} or state:{node_id}:sub_resource
+                parts = key_str.split(":", 2)
+                if len(parts) >= 2:
+                    candidate = parts[1]
+                    # Skip sub-resources (state:node_id:account, etc.)
+                    if len(parts) == 2 and candidate not in known_ids:
+                        ns = _redis_node_status(redis, candidate)
+                        if ns:
+                            statuses.append(ns)
         except Exception:
             pass
 
     return statuses
 
 
-def get_node_or_404(exchange: str) -> Any:
-    """Return in-process TradingNode or raise 404."""
-    node = _node_registry.get(exchange)
+def get_node_or_404(exchange: str, mode: str = "live") -> Any:
+    """Return in-process TradingNode or raise 404.
+
+    Accepts exchange + mode and constructs node_id for lookup.
+    Also falls back to direct exchange lookup for backward compatibility.
+    """
+    from ztrade.core.node_id import make_node_id
+    try:
+        node_id = make_node_id(exchange, mode)
+    except ValueError:
+        node_id = exchange
+
+    node = _node_registry.get(node_id)
+    # Fallback: try bare exchange name for backward compat
     if node is None:
-        raise HTTPException(status_code=404, detail=f"Node '{exchange}' not found or not running in this process")
+        node = _node_registry.get(exchange)
+    if node is None:
+        raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found or not running in this process")
     return node
 
 
-def send_redis_command(exchange: str, command: dict) -> bool:
-    """Push command to Redis cmd:{exchange} list. Returns True on success."""
+def send_redis_command(node_id: str, command: dict) -> bool:
+    """Push command to Redis cmd:{node_id} list. Returns True on success."""
     redis = _redis_client
     if redis is None:
         return False
     try:
-        import json
-        redis.rpush(f"cmd:{exchange}", json.dumps(command))
+        redis.rpush(CacheKey.cmd(node_id), json.dumps(command))
         return True
     except Exception:
         return False

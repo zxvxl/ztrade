@@ -51,7 +51,7 @@ def _build_pipeline():
     """Wire all real components together (no mocks) in backtest mode."""
     clock = SimulatedClock()
     bus = MessageBus()
-    cache = Cache(exchange="e2e_test")
+    cache = Cache("e2e_test")
     cache.update_account({"balance": "10000", "used_margin": "0"})
 
     data_engine = DataEngine(clock=clock, bus=bus, cache=cache)

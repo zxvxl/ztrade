@@ -2,7 +2,7 @@
 
 Reference: ADR-012 §进程控制方式
 
-Commands arrive as JSON on Redis list key `cmd:{exchange}`.
+Commands arrive as JSON on Redis list key `cmd:{node_id}`.
 WebAPI pushes commands via RPUSH; CommandHandler polls with BLPOP.
 
 Supported commands:
@@ -10,7 +10,7 @@ Supported commands:
   RESTART   — restart (exit 1, process manager re-launches)
   PAUSE     — suspend signal generation (keep order tracking)
   RESUME    — resume normal operation
-  PING      — health check (reply PONG to `cmd:{exchange}:reply`)
+  PING      — health check (reply PONG to `cmd:{node_id}:reply`)
 
 Command format:
   {"type": "SHUTDOWN"}
@@ -25,11 +25,9 @@ import json
 import logging
 from typing import Any, Callable, Optional
 
-logger = logging.getLogger(__name__)
+from ztrade.infra.cache import CacheKey
 
-# Redis key patterns
-_CMD_KEY_TEMPLATE = "cmd:{exchange}"
-_REPLY_KEY_TEMPLATE = "cmd:{exchange}:reply"
+logger = logging.getLogger(__name__)
 
 # Supported command types
 CMD_SHUTDOWN = "SHUTDOWN"
@@ -46,7 +44,7 @@ class CommandHandler:
     """Listens for commands on Redis and dispatches to registered handlers.
 
     Usage (Live/Paper mode):
-        handler = CommandHandler(exchange="binance", redis_client=redis)
+        handler = CommandHandler(node_id="binance_live", redis_client=redis)
         handler.register(CMD_SHUTDOWN, node.shutdown)
         handler.register(CMD_PAUSE, node.pause)
         # In the node's main loop:
@@ -55,20 +53,30 @@ class CommandHandler:
             time.sleep(0.1)
 
     Usage (Backtest / test mode):
-        handler = CommandHandler(exchange="backtest", redis_client=None)
+        handler = CommandHandler(node_id="backtest_paper", redis_client=None)
         # inject commands directly:
         handler.inject({"type": "PAUSE"})
 
     Args:
-        exchange:     Exchange name, used for Redis key prefix.
+        node_id:      Node identifier (e.g. "binance_live"). For backward
+                      compatibility, ``exchange`` is accepted as an alias.
         redis_client: Redis client (redis.Redis). None = no-op mode.
+        exchange:     Deprecated alias for node_id (backward compat).
     """
 
-    def __init__(self, exchange: str, redis_client: Optional[Any] = None) -> None:
-        self._exchange = exchange
+    def __init__(
+        self,
+        node_id: str | None = None,
+        redis_client: Optional[Any] = None,
+        *,
+        exchange: str | None = None,
+    ) -> None:
+        # Support legacy exchange= kwarg
+        resolved_id = node_id or exchange or "default"
+        self._node_id = resolved_id
         self._redis = redis_client
-        self._key = _CMD_KEY_TEMPLATE.format(exchange=exchange)
-        self._reply_key = _REPLY_KEY_TEMPLATE.format(exchange=exchange)
+        self._key = CacheKey.cmd(resolved_id)
+        self._reply_key = CacheKey.cmd_reply(resolved_id)
         self._handlers: dict[str, list[Callable]] = {}
         self._injected: list[dict] = []  # for testing / no-Redis mode
 
@@ -170,7 +178,7 @@ class CommandHandler:
         try:
             reply = json.dumps({
                 "type": "PONG",
-                "exchange": self._exchange,
+                "node_id": self._node_id,
                 "request_id": request_id,
             })
             self._redis.rpush(self._reply_key, reply)

@@ -9,12 +9,15 @@ Responsibilities:
 3. Apply R0 pre-filter (FilterChain) to each emitted Signal before publishing.
 4. Publish approved SignalEvents on the MessageBus.
 5. Route RiskDecisionEvents back to the originating strategy.
+6. Write signal_traces to DecisionStore for decision traceability.
 
 R0 FilterChain rules (pre-risk checks):
-- Signal MUST include stop_loss.
-- LONG: stop_loss MUST be < candle.close (stop below entry).
-- SHORT: stop_loss MUST be > candle.close (stop above entry).
-- EXIT: stop_loss not required.
+- R0-a: Signal MUST include stop_loss (non-EXIT).
+- R0-b: LONG: stop_loss MUST be < candle.close; SHORT: stop_loss MUST be > candle.close.
+- R0-b2: Stop distance must be within [0.1%, 10%].
+- R0-c: HALTED state fast rejection.
+- R0-d: Symbol exposure >= 30% fast rejection (optional).
+- EXIT: stop_loss not required, bypasses all checks.
 
 Topic subscribed: events.candle.{instrument_id}.{interval}
 Topic published:  events.signal.{strategy_id}
@@ -24,7 +27,8 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Optional
+from decimal import Decimal
+from typing import TYPE_CHECKING, Optional
 
 from ztrade.core.entities.signal import Signal, SignalType
 from ztrade.core.events.market import CandleEvent, SignalEvent
@@ -33,6 +37,9 @@ from ztrade.core.interfaces import IClock, IMessageBus
 from ztrade.infra.cache import Cache
 
 from .base_strategy import BaseStrategy
+
+if TYPE_CHECKING:
+    from ztrade.infra.decision_store import DecisionStore
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +51,18 @@ class FilterChain:
     returns a non-None rejection reason string.
     """
 
+    def __init__(
+        self,
+        risk_engine=None,
+        portfolio=None,
+        min_stop_distance: Decimal = Decimal("0.001"),   # 0.1%
+        max_stop_distance: Decimal = Decimal("0.10"),     # 10%
+    ) -> None:
+        self._risk_engine = risk_engine
+        self._portfolio = portfolio
+        self._min_stop_distance = min_stop_distance
+        self._max_stop_distance = max_stop_distance
+
     def validate(self, signal: Signal, candle: CandleEvent) -> Optional[str]:
         """Validate signal against the candle that triggered it.
 
@@ -51,25 +70,59 @@ class FilterChain:
             None if the signal passes all filters.
             str  with rejection reason if the signal is invalid.
         """
+        # EXIT signals bypass all checks
         if signal.signal_type == SignalType.EXIT:
-            return None  # EXIT signals bypass stop_loss requirement
+            return None
 
+        # R0-a: stop_loss must exist for non-EXIT signals
         if signal.stop_loss is None:
             return "R0: stop_loss is required for non-EXIT signals"
 
+        # R0-b: direction check
         if signal.signal_type == SignalType.LONG:
             if signal.stop_loss >= candle.close:
                 return (
                     f"R0: LONG stop_loss ({signal.stop_loss}) must be "
                     f"< close ({candle.close})"
                 )
-
         elif signal.signal_type == SignalType.SHORT:
             if signal.stop_loss <= candle.close:
                 return (
                     f"R0: SHORT stop_loss ({signal.stop_loss}) must be "
                     f"> close ({candle.close})"
                 )
+
+        # R0-b2: stop distance reasonableness [0.1%, 10%]
+        if candle.close > 0:
+            stop_distance = abs(candle.close - signal.stop_loss) / candle.close
+            if stop_distance < self._min_stop_distance:
+                return (
+                    f"R0: stop distance {stop_distance:.4%} below minimum "
+                    f"{self._min_stop_distance:.2%}"
+                )
+            if stop_distance > self._max_stop_distance:
+                return (
+                    f"R0: stop distance {stop_distance:.4%} exceeds maximum "
+                    f"{self._max_stop_distance:.2%}"
+                )
+
+        # R0-c: HALTED state fast rejection
+        if self._risk_engine is not None and self._risk_engine.is_halted:
+            return "R0: RiskEngine is HALTED, all opens blocked"
+
+        # R0-d: symbol exposure fast check (optional, R3 in RiskEngine is the full check)
+        if self._portfolio is not None:
+            try:
+                symbol_exposure = self._portfolio.get_symbol_exposure_pct(
+                    signal.instrument_id
+                )
+                if symbol_exposure >= Decimal("0.30"):
+                    return (
+                        f"R0: symbol {signal.instrument_id} exposure "
+                        f"{symbol_exposure:.2%} >= 30% limit"
+                    )
+            except Exception:
+                pass  # data unavailable — skip, R3 will catch in RiskEngine
 
         return None
 

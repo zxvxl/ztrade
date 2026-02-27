@@ -9,15 +9,20 @@
   same_dir_exposure_pct — R6 同向持仓最大暴露 %（默认 30.0）
 
 用法：
-    rt = RuntimeConfig(redis_client=redis, exchange="binance")
+    rt = RuntimeConfig(redis_client=redis, node_id="binance_live")
     rt.set("max_daily_loss_pct", 3.0)   # 立即生效（无需重启）
     v = rt.get("max_daily_loss_pct")    # 3.0
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
+
+from ztrade.infra.cache import CacheKey
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 默认值（与 RiskEngine 规则当前硬编码值保持一致）
@@ -64,15 +69,23 @@ class RuntimeConfig:
     def __init__(
         self,
         redis_client: Any = None,
-        exchange: str = "default",
+        node_id: str = "default_paper",
+        *,
+        exchange: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._store: dict[str, Any] = dict(DEFAULTS)
         self._redis = redis_client
-        self._redis_key = f"ztrade:runtime_config:{exchange}"
+
+        # Support legacy exchange= kwarg for backward compat
+        if exchange is not None and node_id == "default_paper":
+            node_id = exchange
+
+        self._node_id = node_id
+        self._redis_key = CacheKey.config_risk(node_id)
 
         if self._redis is not None:
-            self._load_from_redis()
+            self._migrate_and_load()
 
     # ---- Public API -------------------------------------------------------
 
@@ -112,6 +125,49 @@ class RuntimeConfig:
                     pass
 
     # ---- Internal ---------------------------------------------------------
+
+    def _migrate_and_load(self) -> None:
+        """加载配置。如果存在旧 key，执行一次性迁移。"""
+        # 1) 新 key 已存在 → 直接加载
+        try:
+            if self._redis.exists(self._redis_key):
+                self._load_from_redis()
+                return
+        except Exception:
+            # Redis failure — fall through to defaults
+            return
+
+        # 2) 检查旧 key（兼容迁移）
+        try:
+            exchange = self._node_id.rsplit("_", 1)[0] if "_" in self._node_id else self._node_id
+            old_key = f"ztrade:runtime_config:{exchange}"
+
+            if self._redis.exists(old_key):
+                old_data = self._redis.hgetall(old_key)
+                if old_data:
+                    # Decode bytes
+                    decoded = {
+                        (k.decode() if isinstance(k, bytes) else k):
+                        (v.decode() if isinstance(v, bytes) else v)
+                        for k, v in old_data.items()
+                    }
+                    logger.info(
+                        "Migrating RuntimeConfig: %s -> %s (%d params)",
+                        old_key, self._redis_key, len(decoded),
+                    )
+                    self._redis.hmset(self._redis_key, decoded)
+                    self._redis.delete(old_key)
+                    self._load_from_redis()
+                    return
+        except Exception:
+            logger.warning("RuntimeConfig migration check failed", exc_info=True)
+
+        # 3) 全新启动 → 写入默认值
+        try:
+            self._redis.hmset(self._redis_key, {k: str(v) for k, v in DEFAULTS.items()})
+            logger.info("RuntimeConfig: initialized with defaults at %s", self._redis_key)
+        except Exception:
+            pass
 
     def _load_from_redis(self) -> None:
         try:

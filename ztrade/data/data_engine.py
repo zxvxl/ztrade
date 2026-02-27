@@ -5,7 +5,8 @@ Reference: SYSTEM_ARCHITECTURE_v7.md §7.3 (DataEngine)
 Responsibilities:
 - Receive candle updates from IDataSource adapters (any timeframe)
 - Aggregate lower timeframes to higher timeframes (e.g., 1m → 1h)
-- Store closed bars in Cache
+- Store closed bars in Cache (L1 memory) and Redis (L2, optional)
+- Write ts_close to Redis candle HASH for data freshness detection (I-04)
 - Publish CandleEvent on the MessageBus for each completed bar
 
 Topic naming: events.candle.{instrument_id}.{interval}
@@ -15,11 +16,11 @@ from __future__ import annotations
 
 import logging
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ztrade.core.events.market import CandleEvent
 from ztrade.core.interfaces import IClock, IMessageBus
-from ztrade.infra.cache import Cache
+from ztrade.infra.cache import Cache, CacheKey
 
 if TYPE_CHECKING:
     pass
@@ -73,14 +74,24 @@ class DataEngine:
     Higher timeframes are aggregated from 1m data with strict boundary alignment.
 
     Usage:
-        engine = DataEngine(clock=clock, bus=bus, cache=cache)
+        engine = DataEngine(clock=clock, bus=bus, cache=cache,
+                            node_id="binance_live", redis_client=redis)
         engine.on_raw_candle(candle_event)  # called by IDataSource adapters
     """
 
-    def __init__(self, clock: IClock, bus: IMessageBus, cache: Cache) -> None:
+    def __init__(
+        self,
+        clock: IClock,
+        bus: IMessageBus,
+        cache: Cache,
+        node_id: str = "",
+        redis_client: Any | None = None,
+    ) -> None:
         self._clock = clock
         self._bus = bus
         self._cache = cache
+        self._node_id = node_id
+        self._redis = redis_client
 
         # Aggregation buffers: (instrument_id, target_interval) -> partial candle data
         # Stores: dict with 'open', 'high', 'low', 'close', 'volume', 'ts_open', 'count'
@@ -95,8 +106,13 @@ class DataEngine:
         if not event.is_closed:
             return
 
-        # Store and publish the raw candle
+        # L1: Store in memory deque
         self._cache.add_candle(event.instrument_id, event.interval, event)
+
+        # L2: Sync to Redis (latest candle HASH, overwrite)
+        self._sync_candle_to_redis(event)
+
+        # Publish to MessageBus
         topic = f"events.candle.{event.instrument_id}.{event.interval}"
         self._bus.publish(topic, event)
         logger.debug(
@@ -110,6 +126,32 @@ class DataEngine:
         targets = AGGREGATION_TARGETS.get(event.interval, [])
         for target_interval in targets:
             self._aggregate(event, target_interval)
+
+    def _sync_candle_to_redis(self, event: CandleEvent) -> None:
+        """Write latest candle to Redis HASH (overwrite).
+
+        Key: state:{node_id}:candle:{symbol}:{interval}
+        Critical field: ts_close — data freshness detection basis (I-04)
+        """
+        if self._redis is None or not self._node_id:
+            return
+        key = CacheKey.candle(self._node_id, event.instrument_id, event.interval)
+        try:
+            self._redis.hset(key, mapping={
+                "open": str(event.open),
+                "high": str(event.high),
+                "low": str(event.low),
+                "close": str(event.close),
+                "volume": str(event.volume),
+                "ts_open": str(event.ts_open),
+                "ts_close": str(event.ts_close),
+            })
+        except Exception:
+            logger.warning(
+                "Failed to sync candle %s:%s to Redis",
+                event.instrument_id, event.interval,
+                exc_info=True,
+            )
 
     def _aggregate(self, event: CandleEvent, target_interval: str) -> None:
         """Aggregate a 1m candle into higher timeframe bars.
@@ -162,7 +204,11 @@ class DataEngine:
                 ts_close=buffer["ts_close"],
                 is_closed=True,
             )
+            # L1
             self._cache.add_candle(event.instrument_id, target_interval, agg_event)
+            # L2: Redis sync
+            self._sync_candle_to_redis(agg_event)
+            # Publish
             topic = f"events.candle.{event.instrument_id}.{target_interval}"
             self._bus.publish(topic, agg_event)
             logger.debug(
@@ -175,3 +221,13 @@ class DataEngine:
             # Clear buffer for next bar
             del self._agg_buffers[key]
 
+    def get_latest_candle_ts(self, instrument_id: str, interval: str = "1m") -> int | None:
+        """Return ts_close of the latest candle for the given instrument (from L1).
+
+        Use case: local data freshness quick check (no Redis query needed).
+        """
+        candles = self._cache.get_candles(instrument_id, interval, n=1)
+        if not candles:
+            return None
+        latest = candles[-1]
+        return getattr(latest, "ts_close", None)

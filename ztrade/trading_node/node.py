@@ -34,6 +34,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from ztrade.core.config import TradingConfig
+from ztrade.core.node_id import make_node_id
 from ztrade.infra.log_config import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ class TradingNode:
     ) -> None:
         self._exchange = exchange
         self._mode = mode
+        self._node_id = make_node_id(exchange, mode)
         self._redis = redis_client
         self._config = config or TradingConfig()
         self._state = NodeState.STARTING
@@ -102,6 +104,10 @@ class TradingNode:
         self._start_time: Optional[float] = None  # epoch seconds when start() called
 
     # ---- Public API -------------------------------------------------------
+
+    @property
+    def node_id(self) -> str:
+        return self._node_id
 
     @property
     def state(self) -> NodeState:
@@ -186,8 +192,8 @@ class TradingNode:
             # Recover cached state from Redis after reconnect
             from ztrade.infra.cache import Cache
             if self._cache is None:
-                self._cache = Cache(exchange=self._exchange, redis_client=self._redis)
-            stats = self._cache.recover_from_redis(self._exchange)
+                self._cache = Cache(node_id=self._node_id, redis_client=self._redis)
+            stats = self._cache.recover_from_redis(self._node_id)
             logger.info(
                 "[Stage 2] State recovered from Redis: positions=%d, orders=%d, account=%s",
                 stats["positions"], stats["orders"], stats["account"],
@@ -229,13 +235,13 @@ class TradingNode:
         # Core infra
         self._clock = SystemClock()
         self._bus = MessageBus()
-        self._cache = Cache(exchange=self._exchange, redis_client=self._redis)
+        self._cache = Cache(node_id=self._node_id, redis_client=self._redis)
 
         # Runtime config (hot-reload of risk parameters without restart)
         from ztrade.infra.runtime_config import RuntimeConfig
         self._runtime_config = RuntimeConfig(
             redis_client=self._redis,
-            exchange=self._exchange,
+            node_id=self._node_id,
         )
 
         # Data engine
@@ -319,7 +325,7 @@ class TradingNode:
 
         # Command handler
         self._command_handler = CommandHandler(
-            exchange=self._exchange,
+            node_id=self._node_id,
             redis_client=self._redis,
         )
         self._register_commands()
@@ -501,7 +507,8 @@ class TradingNode:
         self._heartbeat_thread.start()
 
     def _heartbeat_loop(self) -> None:
-        state_key = _STATE_KEY_TEMPLATE.format(exchange=self._exchange)
+        from ztrade.infra.cache import CacheKey
+        state_key = CacheKey.state(self._node_id)
         while self._running:
             try:
                 if self._redis is not None:
@@ -605,7 +612,8 @@ class TradingNode:
     def _flush_state(self) -> None:
         if self._redis is not None:
             try:
-                state_key = _STATE_KEY_TEMPLATE.format(exchange=self._exchange)
+                from ztrade.infra.cache import CacheKey
+                state_key = CacheKey.state(self._node_id)
                 self._redis.hset(state_key, "state", NodeState.STOPPED.value)
                 self._redis.hset(state_key, "heartbeat", self._clock.timestamp_ms()
                                  if self._clock else int(time.time() * 1000))

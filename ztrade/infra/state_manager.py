@@ -6,11 +6,11 @@ Two implementations:
 - RedisStateManager: writes state to Redis, publishes events via Pub/Sub (Live/Paper)
 - NullStateManager: no-op for Backtest mode (no Redis interaction)
 
-Redis key conventions (from ADR-003 + naming-convention.md):
-- state:{exchange}:position:{symbol}  - position state
-- state:{exchange}:account            - account state
-- state:{exchange}:order:{id}         - individual order state
-- pub:{exchange}:{event_type}         - event Pub/Sub channel
+Redis key conventions (using CacheKey with node_id):
+- state:{node_id}:position:{symbol}  - position state
+- state:{node_id}:account            - account state
+- state:{node_id}:order:{id}         - individual order state
+- pub:{node_id}:alert                - alert Pub/Sub channel
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from decimal import Decimal
 from typing import Any
 
 from ztrade.core.interfaces import IStateManager
+from ztrade.infra.cache import CacheKey
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,10 @@ class RedisStateManager(IStateManager):
 
     All Redis operations use redis-py with connection pool reuse.
     The redis_client should be a redis.Redis instance from a shared pool.
+
+    Note: All methods accept node_id (e.g. "binance_live") as the first
+    parameter. For backward compatibility, the parameter is still named
+    "exchange" in the interface but callers should pass node_id.
     """
 
     def __init__(self, redis_client: Any) -> None:
@@ -66,14 +71,14 @@ class RedisStateManager(IStateManager):
 
     def sync_position(self, exchange: str, position: Any) -> None:
         symbol = self._get_symbol(position)
-        key = f"state:{exchange}:position:{symbol}"
+        key = CacheKey.position(exchange, symbol)
         try:
             self._redis.hset(key, mapping=self._str_values(_to_dict(position)))
         except Exception:
             logger.error("Failed to sync position %s to Redis", symbol, exc_info=True)
 
     def sync_account(self, exchange: str, account: Any) -> None:
-        key = f"state:{exchange}:account"
+        key = CacheKey.account(exchange)
         try:
             self._redis.hset(key, mapping=self._str_values(_to_dict(account)))
         except Exception:
@@ -81,7 +86,7 @@ class RedisStateManager(IStateManager):
 
     def sync_order(self, exchange: str, order: Any) -> None:
         order_id = self._get_order_id(order)
-        key = f"state:{exchange}:order:{order_id}"
+        key = CacheKey.order(exchange, order_id)
         try:
             self._redis.hset(key, mapping=self._str_values(_to_dict(order)))
         except Exception:
@@ -98,7 +103,7 @@ class RedisStateManager(IStateManager):
 
     def sync_protection(self, exchange: str, position_id: str, data: dict) -> None:
         """Persist Protection record so it survives node restart."""
-        key = f"state:{exchange}:protection:{position_id}"
+        key = CacheKey.bracket(exchange, position_id)
         try:
             self._redis.hset(key, mapping=self._str_values(data))
         except Exception:
@@ -108,7 +113,7 @@ class RedisStateManager(IStateManager):
 
     def remove_protection(self, exchange: str, position_id: str) -> None:
         """Delete Protection record when position is closed."""
-        key = f"state:{exchange}:protection:{position_id}"
+        key = CacheKey.bracket(exchange, position_id)
         try:
             self._redis.delete(key)
         except Exception:
@@ -117,9 +122,9 @@ class RedisStateManager(IStateManager):
             )
 
     def recover_protections(self, exchange: str) -> list[dict]:
-        """Scan and return all persisted Protection records for this exchange."""
+        """Scan and return all persisted Protection records for this node."""
         results: list[dict] = []
-        prefix = f"state:{exchange}:protection:*"
+        prefix = CacheKey.bracket_pattern(exchange)
         try:
             cursor = 0
             while True:
@@ -138,6 +143,14 @@ class RedisStateManager(IStateManager):
         except Exception:
             logger.error("Failed to recover protections from Redis", exc_info=True)
         return results
+
+    def publish_alert(self, node_id: str, alert_data: dict) -> None:
+        """Publish alert via dedicated Pub/Sub channel."""
+        channel = CacheKey.pub_alert(node_id)
+        try:
+            self._redis.publish(channel, json.dumps(alert_data, cls=_DecimalEncoder, default=str))
+        except Exception:
+            logger.error("Failed to publish alert to %s", channel, exc_info=True)
 
     @staticmethod
     def _get_symbol(position: Any) -> str:

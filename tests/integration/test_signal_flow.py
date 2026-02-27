@@ -51,7 +51,7 @@ def _setup_pipeline():
     """Wire the full signal pipeline with in-memory components."""
     clock = SimulatedClock()
     bus = LiveMessageBus()
-    cache = Cache(exchange="integration_test", redis_client=None)
+    cache = Cache("integration_test", redis_client=None)
 
     # Prime account balance so risk engine doesn't reject due to zero margin
     cache.update_account({"balance": "10000", "used_margin": "0"})
