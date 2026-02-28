@@ -180,6 +180,24 @@ class Order:
             OrderStatus.DENIED,
         )
 
+    def to_dict(self) -> dict[str, str]:
+        """Serialize all order fields to a flat dict (string values) for Redis."""
+        return {
+            "client_order_id": self._client_order_id,
+            "venue_order_id": self._venue_order_id or "",
+            "instrument_id": self._instrument_id,
+            "strategy_id": self._strategy_id,
+            "side": self._side,
+            "order_type": self._order_type,
+            "quantity": str(self._quantity),
+            "price": str(self._price) if self._price else "",
+            "stop_price": str(self._stop_price) if self._stop_price else "",
+            "filled_qty": str(self._filled_qty),
+            "avg_px": str(self._avg_px),
+            "status": self._status.value,
+            "bracket_id": self._bracket_id or "",
+        }
+
     def __repr__(self) -> str:
         return (
             f"Order(id={self._client_order_id}, "

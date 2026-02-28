@@ -26,10 +26,12 @@ Topic published:  events.signal.{strategy_id}
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Optional
 
+from ztrade.core.decision_trace import CandleSnapshot, MarketSnapshot, SignalTrace
 from ztrade.core.entities.signal import Signal, SignalType
 from ztrade.core.events.market import CandleEvent, SignalEvent
 from ztrade.core.events.risk import RiskDecisionEvent
@@ -139,12 +141,23 @@ class SignalEngine:
     Strategies are invoked synchronously within on_candle().
     """
 
-    def __init__(self, clock: IClock, bus: IMessageBus, cache: Cache) -> None:
+    def __init__(
+        self,
+        clock: IClock,
+        bus: IMessageBus,
+        cache: Cache,
+        *,
+        node_id: str = "unknown",
+        decision_store: Optional[DecisionStore] = None,
+    ) -> None:
         self._clock = clock
         self._bus = bus
         self._cache = cache
+        self._node_id = node_id
+        self._decision_store = decision_store
         self._filter_chain = FilterChain()
         self._paused = False
+        self._in_risk_callback = False
         # strategy_id -> strategy instance
         self._strategies: dict[str, BaseStrategy] = {}
         # instrument_id -> list of strategy_ids
@@ -236,6 +249,13 @@ class SignalEngine:
 
     def _process_signal(self, signal: Signal, candle: CandleEvent) -> None:
         """Apply R0 filter and publish if signal is valid."""
+        if self._in_risk_callback:
+            logger.error(
+                "Signal from '%s' rejected: generated inside on_risk_decision callback",
+                signal.strategy_id,
+            )
+            return
+
         rejection = self._filter_chain.validate(signal, candle)
         if rejection:
             logger.warning(
@@ -243,6 +263,7 @@ class SignalEngine:
                 signal.strategy_id,
                 rejection,
             )
+            self._write_signal_trace(signal, candle, r0_result=rejection)
             return
 
         signal_event = SignalEvent(
@@ -264,6 +285,7 @@ class SignalEngine:
             signal.instrument_id,
             signal.strategy_id,
         )
+        self._write_signal_trace(signal, candle, r0_result="PASS")
 
     def _on_risk_decision(self, event: RiskDecisionEvent) -> None:
         """Route RiskDecisionEvent back to the originating strategy."""
@@ -271,9 +293,86 @@ class SignalEngine:
         strategy = self._strategies.get(sid)
         if strategy is None:
             return
+        self._in_risk_callback = True
         try:
             strategy.on_risk_decision(event)
         except Exception:
             logger.error(
                 "Strategy '%s' raised in on_risk_decision", sid, exc_info=True
             )
+        finally:
+            self._in_risk_callback = False
+
+    # -----------------------------------------------------------------
+    # Gap 3: WebAPI helpers
+    # -----------------------------------------------------------------
+
+    def get_strategies(self) -> list[dict]:
+        """Return list of registered strategies with basic info.
+
+        Used by WebAPI GET /api/v1/strategies.
+        """
+        result = []
+        for sid, strategy in self._strategies.items():
+            result.append({
+                "name": sid,
+                "instruments": list(strategy.instruments),
+                "enabled": not getattr(strategy, "paused", False),
+            })
+        return result
+
+    def get_strategy_detail(self, strategy_id: str) -> Optional[dict]:
+        """Return detailed info for a single strategy, or None if not found."""
+        strategy = self._strategies.get(strategy_id)
+        if strategy is None:
+            return None
+        return {
+            "name": strategy_id,
+            "instruments": list(strategy.instruments),
+            "enabled": not getattr(strategy, "paused", False),
+        }
+
+    # -----------------------------------------------------------------
+    # Gap 4: Signal trace persistence
+    # -----------------------------------------------------------------
+
+    def _write_signal_trace(
+        self,
+        signal: Signal,
+        candle: CandleEvent,
+        r0_result: str,
+    ) -> None:
+        """Write signal trace to DecisionStore for decision traceability."""
+        if self._decision_store is None:
+            return
+        try:
+            candle_snap = CandleSnapshot(
+                interval=candle.interval,
+                open_time_ms=candle.ts_open,
+                open=candle.open,
+                high=candle.high,
+                low=candle.low,
+                close=candle.close,
+                volume=candle.volume,
+            )
+            market_snap = MarketSnapshot(
+                timestamp_ms=self._clock.timestamp_ms(),
+                symbol=signal.instrument_id,
+                current_price=candle.close,
+                bid_price=candle.close,
+                ask_price=candle.close,
+                candles={candle.interval: candle_snap},
+            )
+            trace = SignalTrace(
+                trace_id=signal.signal_id or SignalTrace.generate_id(),
+                timestamp_ms=self._clock.timestamp_ms(),
+                source="SignalEngine",
+                strategy_name=signal.strategy_id,
+                symbol=signal.instrument_id,
+                direction=signal.signal_type.value,
+                market_snapshot=market_snap,
+                reason_text=r0_result,
+            )
+            self._decision_store.save_signal_trace(trace)
+        except Exception as e:
+            logger.warning("Failed to write signal trace: %s", e)

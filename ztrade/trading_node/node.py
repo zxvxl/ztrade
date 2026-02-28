@@ -245,7 +245,10 @@ class TradingNode:
         )
 
         # Data engine
-        self._data_engine = DataEngine(clock=self._clock, bus=self._bus, cache=self._cache)
+        self._data_engine = DataEngine(
+            clock=self._clock, bus=self._bus, cache=self._cache,
+            node_id=self._node_id, redis_client=self._redis,
+        )
 
         # Portfolio
         self._portfolio = Portfolio(clock=self._clock, bus=self._bus, cache=self._cache)

@@ -63,13 +63,17 @@ class DecisionStore:
     使用SQLite作为持久化存储，支持按时间、品种、策略等多维度查询。
     """
 
-    def __init__(self, db_path: str = "data/decisions.db") -> None:
+    def __init__(self, db_path: str = "data/decisions.db", node_id: str = "unknown") -> None:
         self._db_path = db_path
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._node_id = node_id
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=5.0)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA mmap_size=67108864")
+        self._conn.execute("PRAGMA wal_autocheckpoint=1000")
         self._ensure_tables()
-        logger.info("DecisionStore initialized at %s", db_path)
+        self._migrate_node_id()
+        logger.info("DecisionStore initialized at %s (node_id=%s)", db_path, node_id)
 
     def _ensure_tables(self) -> None:
         """创建必要的表结构"""
@@ -78,6 +82,7 @@ class DecisionStore:
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS signal_traces (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id TEXT NOT NULL DEFAULT 'unknown',
                 trace_id TEXT UNIQUE NOT NULL,
                 timestamp_ms INTEGER NOT NULL,
                 source TEXT NOT NULL,
@@ -96,7 +101,8 @@ class DecisionStore:
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS risk_check_traces (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                trace_id TEXT NOT NULL,
+                node_id TEXT NOT NULL DEFAULT 'unknown',
+                trace_id TEXT NOT NULL UNIQUE,
                 final_decision TEXT NOT NULL,
                 final_quantity TEXT NOT NULL,
                 original_quantity TEXT NOT NULL,
@@ -116,6 +122,7 @@ class DecisionStore:
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS order_intents (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id TEXT NOT NULL DEFAULT 'unknown',
                 intent_id TEXT UNIQUE NOT NULL,
                 signal_id TEXT NOT NULL,
                 trace_id TEXT,
@@ -140,6 +147,20 @@ class DecisionStore:
             )
         """)
         
+        # 告警历史表
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS alert_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                alert_id TEXT UNIQUE NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                node_id TEXT NOT NULL DEFAULT 'unknown',
+                alert_type TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'INFO',
+                status TEXT NOT NULL DEFAULT 'active',
+                message TEXT NOT NULL
+            )
+        """)
+
         # TP/SL追踪表
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS bracket_orders (
@@ -185,25 +206,57 @@ class DecisionStore:
             ON order_intents(created_at_ms)
         """)
         self._conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_risk_traces_time 
+            CREATE INDEX IF NOT EXISTS idx_risk_traces_time
             ON risk_check_traces(check_start_ms)
         """)
-        
+        self._conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_signal_traces_node_time
+            ON signal_traces(node_id, timestamp_ms DESC)
+        """)
+        self._conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_intents_node_status
+            ON order_intents(node_id, status)
+        """)
+        self._conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_alert_time
+            ON alert_history(timestamp_ms DESC)
+        """)
+        self._conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_alert_node_type
+            ON alert_history(node_id, alert_type)
+        """)
+
+        self._conn.commit()
+
+    def _migrate_node_id(self) -> None:
+        """Idempotent migration: add node_id column if missing."""
+        for table in ("signal_traces", "risk_check_traces", "order_intents"):
+            try:
+                cols = [row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")]
+                if "node_id" not in cols:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN node_id TEXT NOT NULL DEFAULT 'unknown'"
+                    )
+                    logger.info("Added node_id column to %s", table)
+            except Exception as e:
+                logger.warning("Migration failed for %s: %s", table, e)
         self._conn.commit()
 
     # =========================================================================
     # SignalTrace 操作
     # =========================================================================
 
-    def save_signal_trace(self, trace: SignalTrace) -> bool:
+    def save_signal_trace(self, trace: SignalTrace, node_id: Optional[str] = None) -> bool:
         """保存信号溯源记录"""
+        _nid = node_id or self._node_id
         try:
             self._conn.execute(
-                """INSERT OR REPLACE INTO signal_traces 
-                   (trace_id, timestamp_ms, source, strategy_name, symbol, direction,
+                """INSERT OR REPLACE INTO signal_traces
+                   (node_id, trace_id, timestamp_ms, source, strategy_name, symbol, direction,
                     market_snapshot, decision_conditions, strategy_params, reason_text)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
+                    _nid,
                     trace.trace_id,
                     trace.timestamp_ms,
                     trace.source,
@@ -233,16 +286,16 @@ class DecisionStore:
             return None
         
         return SignalTrace(
-            trace_id=row[1],
-            timestamp_ms=row[2],
-            source=row[3],
-            strategy_name=row[4],
-            symbol=row[5],
-            direction=row[6],
-            market_snapshot=MarketSnapshot(**_from_json(row[7])),
-            decision_conditions=_from_json(row[8]) if row[8] else [],
-            strategy_params=_from_json(row[9]) if row[9] else {},
-            reason_text=row[10],
+            trace_id=row[2],
+            timestamp_ms=row[3],
+            source=row[4],
+            strategy_name=row[5],
+            symbol=row[6],
+            direction=row[7],
+            market_snapshot=MarketSnapshot(**_from_json(row[8])),
+            decision_conditions=_from_json(row[9]) if row[9] else [],
+            strategy_params=_from_json(row[10]) if row[10] else {},
+            reason_text=row[11],
         )
 
     def list_signal_traces(
@@ -286,16 +339,16 @@ class DecisionStore:
         results = []
         for row in cursor:
             results.append(SignalTrace(
-                trace_id=row[1],
-                timestamp_ms=row[2],
-                source=row[3],
-                strategy_name=row[4],
-                symbol=row[5],
-                direction=row[6],
-                market_snapshot=MarketSnapshot(**_from_json(row[7])),
-                decision_conditions=_from_json(row[8]) if row[8] else [],
-                strategy_params=_from_json(row[9]) if row[9] else {},
-                reason_text=row[10],
+                trace_id=row[2],
+                timestamp_ms=row[3],
+                source=row[4],
+                strategy_name=row[5],
+                symbol=row[6],
+                direction=row[7],
+                market_snapshot=MarketSnapshot(**_from_json(row[8])),
+                decision_conditions=_from_json(row[9]) if row[9] else [],
+                strategy_params=_from_json(row[10]) if row[10] else {},
+                reason_text=row[11],
             ))
         return results
 
@@ -303,16 +356,18 @@ class DecisionStore:
     # RiskCheckTrace 操作
     # =========================================================================
 
-    def save_risk_check_trace(self, trace: RiskCheckTrace) -> bool:
+    def save_risk_check_trace(self, trace: RiskCheckTrace, node_id: Optional[str] = None) -> bool:
         """保存风控检查记录"""
+        _nid = node_id or self._node_id
         try:
             self._conn.execute(
-                """INSERT OR REPLACE INTO risk_check_traces 
-                   (trace_id, final_decision, final_quantity, original_quantity,
+                """INSERT OR REPLACE INTO risk_check_traces
+                   (node_id, trace_id, final_decision, final_quantity, original_quantity,
                     rule_checks, reject_reason, triggered_rules, risk_snapshot,
                     suggestions, check_start_ms, check_end_ms)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
+                    _nid,
                     trace.trace_id,
                     trace.final_decision,
                     str(trace.final_quantity),
@@ -343,17 +398,17 @@ class DecisionStore:
             return None
         
         return RiskCheckTrace(
-            trace_id=row[1],
-            final_decision=row[2],
-            final_quantity=Decimal(row[3]),
-            original_quantity=Decimal(row[4]),
-            rule_checks=_from_json(row[5]),
-            reject_reason=row[6],
-            triggered_rules=_from_json(row[7]) if row[7] else [],
-            risk_snapshot=_from_json(row[8]) if row[8] else None,
-            suggestions=_from_json(row[9]) if row[9] else [],
-            check_start_ms=row[10],
-            check_end_ms=row[11],
+            trace_id=row[2],
+            final_decision=row[3],
+            final_quantity=Decimal(row[4]),
+            original_quantity=Decimal(row[5]),
+            rule_checks=_from_json(row[6]),
+            reject_reason=row[7],
+            triggered_rules=_from_json(row[8]) if row[8] else [],
+            risk_snapshot=_from_json(row[9]) if row[9] else None,
+            suggestions=_from_json(row[10]) if row[10] else [],
+            check_start_ms=row[11],
+            check_end_ms=row[12],
         )
 
     def get_risk_stats(
@@ -399,17 +454,19 @@ class DecisionStore:
     # OrderIntent 操作
     # =========================================================================
 
-    def save_order_intent(self, intent: OrderIntent) -> bool:
+    def save_order_intent(self, intent: OrderIntent, node_id: Optional[str] = None) -> bool:
         """保存订单意图"""
+        _nid = node_id or self._node_id
         try:
             self._conn.execute(
-                """INSERT OR REPLACE INTO order_intents 
-                   (intent_id, signal_id, trace_id, exchange, symbol, direction, action,
+                """INSERT OR REPLACE INTO order_intents
+                   (node_id, intent_id, signal_id, trace_id, exchange, symbol, direction, action,
                     requested_qty, approved_qty, filled_qty, entry_price, stop_loss, take_profit,
                     status, status_history, parent_order_id, tp_order_id, sl_order_id,
                     created_at_ms, updated_at_ms)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
+                    _nid,
                     intent.intent_id,
                     intent.signal_id,
                     intent.trace_id,
@@ -508,33 +565,33 @@ class DecisionStore:
     def _row_to_intent(self, row: sqlite3.Row) -> OrderIntent:
         """将数据库行转换为OrderIntent对象"""
         from ztrade.core.decision_trace import StatusTransition
-        
+
         status_history = []
-        if row[15]:
-            for h in _from_json(row[15]):
+        if row[16]:
+            for h in _from_json(row[16]):
                 status_history.append(StatusTransition(**h))
-        
+
         return OrderIntent(
-            intent_id=row[1],
-            signal_id=row[2],
-            trace_id=row[3],
-            exchange=row[4],
-            symbol=row[5],
-            direction=row[6],
-            action=row[7],
-            requested_qty=Decimal(row[8]),
-            approved_qty=Decimal(row[9]),
-            filled_qty=Decimal(row[10]),
-            entry_price=Decimal(row[11]) if row[11] else None,
-            stop_loss=Decimal(row[12]) if row[12] else None,
-            take_profit=Decimal(row[13]) if row[13] else None,
-            status=IntentStatus(row[14]),
+            intent_id=row[2],
+            signal_id=row[3],
+            trace_id=row[4],
+            exchange=row[5],
+            symbol=row[6],
+            direction=row[7],
+            action=row[8],
+            requested_qty=Decimal(row[9]),
+            approved_qty=Decimal(row[10]),
+            filled_qty=Decimal(row[11]),
+            entry_price=Decimal(row[12]) if row[12] else None,
+            stop_loss=Decimal(row[13]) if row[13] else None,
+            take_profit=Decimal(row[14]) if row[14] else None,
+            status=IntentStatus(row[15]),
             status_history=status_history,
-            parent_order_id=row[16],
-            tp_order_id=row[17],
-            sl_order_id=row[18],
-            created_at_ms=row[19],
-            updated_at_ms=row[20],
+            parent_order_id=row[17],
+            tp_order_id=row[18],
+            sl_order_id=row[19],
+            created_at_ms=row[20],
+            updated_at_ms=row[21],
         )
 
     # =========================================================================
@@ -619,6 +676,123 @@ class DecisionStore:
             order_intent=intent,
             bracket_status=bracket_status,
         )
+
+    # =========================================================================
+    # Alert 操作
+    # =========================================================================
+
+    def save_alert(
+        self,
+        alert_id: str,
+        node_id: str,
+        alert_type: str,
+        severity: str,
+        message: str,
+    ) -> None:
+        """保存告警记录"""
+        self._conn.execute(
+            """INSERT OR REPLACE INTO alert_history
+               (alert_id, timestamp_ms, node_id, alert_type, severity, status, message)
+               VALUES (?, ?, ?, ?, ?, 'active', ?)""",
+            (alert_id, int(time.time() * 1000), node_id, alert_type, severity, message),
+        )
+        self._conn.commit()
+
+    def update_alert_status(self, alert_id: str, status: str) -> bool:
+        """更新告警状态"""
+        cursor = self._conn.execute(
+            "UPDATE alert_history SET status = ? WHERE alert_id = ?",
+            (status, alert_id),
+        )
+        self._conn.commit()
+        return cursor.rowcount > 0
+
+    def list_alerts(
+        self,
+        node_id: Optional[str] = None,
+        alert_type: Optional[str] = None,
+        severity: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """列表查询告警记录"""
+        conditions: List[str] = []
+        params: List[Any] = []
+
+        if node_id:
+            conditions.append("node_id = ?")
+            params.append(node_id)
+        if alert_type:
+            conditions.append("alert_type = ?")
+            params.append(alert_type)
+        if severity:
+            conditions.append("severity = ?")
+            params.append(severity)
+        if status:
+            conditions.append("status = ?")
+            params.append(status)
+
+        where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
+
+        cursor = self._conn.execute(
+            f"""SELECT alert_id, timestamp_ms, node_id, alert_type, severity, status, message
+                FROM alert_history {where_clause}
+                ORDER BY timestamp_ms DESC LIMIT ? OFFSET ?""",
+            (*params, limit, offset),
+        )
+
+        return [
+            {
+                "alert_id": row[0],
+                "timestamp_ms": row[1],
+                "node_id": row[2],
+                "alert_type": row[3],
+                "severity": row[4],
+                "status": row[5],
+                "message": row[6],
+            }
+            for row in cursor
+        ]
+
+    # =========================================================================
+    # Readonly Connection & Utilities
+    # =========================================================================
+
+    def create_readonly_connection(self) -> sqlite3.Connection:
+        """Create a readonly connection for WebAPI reads."""
+        conn = sqlite3.connect(
+            f"file:{self._db_path}?mode=ro", uri=True, check_same_thread=False
+        )
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    def cleanup_old_records(self, days: int = 90) -> int:
+        """Delete records older than N days. Returns total deleted count."""
+        cutoff_ms = int((time.time() - days * 86400) * 1000)
+        total = 0
+        for table, col in [
+            ("signal_traces", "timestamp_ms"),
+            ("risk_check_traces", "check_start_ms"),
+            ("order_intents", "created_at_ms"),
+            ("alert_history", "timestamp_ms"),
+        ]:
+            cursor = self._conn.execute(
+                f"DELETE FROM {table} WHERE {col} < ?", (cutoff_ms,)
+            )
+            total += cursor.rowcount
+        self._conn.commit()
+        logger.info("Cleaned up %d records older than %d days", total, days)
+        return total
+
+    def backup_database(self, backup_path: str) -> None:
+        """Backup database using sqlite3 backup API."""
+        dst = sqlite3.connect(backup_path)
+        try:
+            self._conn.backup(dst)
+            logger.info("Database backed up to %s", backup_path)
+        finally:
+            dst.close()
 
     def close(self) -> None:
         """关闭数据库连接"""

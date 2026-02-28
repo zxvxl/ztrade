@@ -25,7 +25,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
 from ztrade.core.events.market import SignalType
 from ztrade.core.events.order import (
@@ -78,6 +78,8 @@ class ExecutionEngine:
         executor: IExecutor,
         processor: Optional[OrderProcessor] = None,
         default_leverage: int = 10,
+        node_id: str = "unknown",
+        decision_store: Any | None = None,
     ) -> None:
         self._clock = clock
         self._bus = bus
@@ -85,6 +87,8 @@ class ExecutionEngine:
         self._executor = executor
         self._processor = processor or OrderProcessor(cache=cache, bus=bus)
         self._leverage = default_leverage
+        self._node_id = node_id
+        self._decision_store = decision_store
 
         # Thread pool for non-blocking executor calls (live mode HTTP)
         self._thread_pool = ThreadPoolExecutor(
@@ -98,7 +102,7 @@ class ExecutionEngine:
         # Subscribe to risk decisions (approved signals become orders)
         self._bus.subscribe("events.risk_decision.*", self._on_risk_decision)
 
-        logger.info("ExecutionEngine initialized")
+        logger.info("ExecutionEngine initialized (node_id=%s)", node_id)
 
     # ---- Public API -------------------------------------------------------
 
@@ -138,6 +142,86 @@ class ExecutionEngine:
             extra={"instrument_id": instrument_id, "client_order_id": coid},
         )
         return coid
+
+    def close_position(
+        self,
+        instrument_id: str,
+        strategy_id: str | None = None,
+        reason: str = "manual",
+    ) -> list[str]:
+        """Close open position(s) by submitting market EXIT orders.
+
+        Used by CommandHandler CMD_CLOSE_POSITION.
+
+        Args:
+            instrument_id: Instrument to close (e.g. "BTCUSDT").
+            strategy_id:   Optional filter; None = close all strategies for this instrument.
+            reason:        Close reason for logging.
+
+        Returns:
+            List of client_order_ids created.
+        """
+        positions = self._cache.get_all_positions()
+        order_ids: list[str] = []
+
+        for key, pos in positions.items():
+            pos_instrument = (
+                pos.get("instrument_id", "") if isinstance(pos, dict)
+                else getattr(pos, "instrument_id", "")
+            )
+            pos_strategy = (
+                pos.get("strategy_id", "") if isinstance(pos, dict)
+                else getattr(pos, "strategy_id", "")
+            )
+
+            if pos_instrument != instrument_id:
+                continue
+            if strategy_id and pos_strategy != strategy_id:
+                continue
+
+            # Determine close direction (opposite of position side)
+            pos_side = (
+                pos.get("side", "LONG") if isinstance(pos, dict)
+                else getattr(pos, "side", "LONG")
+            )
+            if hasattr(pos_side, "value"):
+                pos_side = pos_side.value
+            close_side = "SELL" if pos_side == "LONG" else "BUY"
+
+            # Get position quantity
+            pos_qty = (
+                pos.get("quantity", 0) if isinstance(pos, dict)
+                else getattr(pos, "quantity", 0)
+            )
+            qty = Decimal(str(pos_qty))
+            if qty <= 0:
+                continue
+
+            coid = f"CLOSE-{uuid.uuid4().hex[:12]}"
+            ts = self._clock.timestamp_ms()
+
+            init = OrderInitialized(
+                event_id=str(uuid.uuid4()),
+                client_order_id=coid,
+                instrument_id=instrument_id,
+                strategy_id=pos_strategy,
+                ts_event=ts,
+                ts_init=ts,
+                order_type=_MARKET,
+                side=close_side,
+                quantity=qty,
+                reduce_only=True,
+            )
+            order = self._processor.process(init)
+            self._thread_pool.submit(self._submit_with_retry, order)
+            order_ids.append(coid)
+
+            logger.info(
+                "Manual close order %s: %s %s qty=%s reason=%s",
+                coid, close_side, instrument_id, qty, reason,
+            )
+
+        return order_ids
 
     def cancel_order(self, client_order_id: str) -> None:
         """Request cancellation of an active order."""
