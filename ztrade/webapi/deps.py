@@ -43,6 +43,27 @@ def register_node(node_id: str, node: Any) -> None:
     """Register a node. key = node_id (e.g. 'binance_live')."""
     _node_registry[node_id] = node
 
+    # Initialize EventBridge for WebSocket event broadcasting
+    try:
+        from ztrade.webapi.event_bridge import EventBridge, set_event_bridge
+        from ztrade.webapi.ws_manager import manager
+
+        bus = getattr(node, "_bus", None)
+        if bus:
+            bridge = EventBridge(bus=bus)
+            # Set broadcast function to ws_manager.broadcast
+            import asyncio
+
+            async def broadcast_fn(message: dict):
+                await manager.broadcast(message)
+
+            bridge.set_broadcast_fn(broadcast_fn)
+            bridge.subscribe()
+            set_event_bridge(bridge)
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning("Failed to initialize EventBridge for %s: %s", node_id, e)
+
 
 def unregister_node(node_id: str) -> None:
     _node_registry.pop(node_id, None)

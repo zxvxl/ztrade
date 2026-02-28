@@ -111,7 +111,7 @@ class Portfolio:
 
         if existing is None or existing.is_closed:
             # New position opened
-            pos = Position(fill.instrument_id, fill.strategy_id, fill)
+            pos = Position(fill.instrument_id, fill.strategy_id, fill, signal_id=getattr(fill, 'signal_id', None))
             self._cache.add_position(key, pos)
             self._update_daily_pnl(fill.instrument_id, fill.commission * -1)
 

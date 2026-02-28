@@ -231,6 +231,7 @@ const store = reactive({
   decisionTotal: 0,
   decisionTimeline: null,
   decisionStrategyStats: [],
+  wsDecisionEvents: [],  // Real-time decision events from WebSocket
 
   // Strategies
   strategies: [],
@@ -549,6 +550,36 @@ const DashboardPage = defineComponent({
         </div>
       </div>
 
+      <!-- Real-time Decision Events -->
+      <div class="card" style="margin-top:16px">
+        <div class="card-title" style="display:flex;align-items:center;justify-content:space-between">
+          REAL-TIME DECISION STREAM
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="badge" :class="store.wsConnected ? 'pass' : 'fail'">{{ store.wsConnected ? 'LIVE' : 'DISCONNECTED' }}</span>
+            <button class="btn btn-ghost btn-sm" @click="store.wsDecisionEvents = []">Clear</button>
+          </div>
+        </div>
+        <div class="log-stream" style="max-height:200px">
+          <div v-for="(evt, i) in store.wsDecisionEvents.slice(0, 50)" :key="i" class="log-line" :class="{ 'flash-new': i === 0 }">
+            <span class="log-ts">{{ fmtTime(evt.ts) }}</span>
+            <span :class="'event-badge event-' + evt.type">{{ evt.type.toUpperCase() }}</span>
+            <span class="log-msg" v-if="evt.type === 'signal'">
+              {{ evt.data.direction }} {{ evt.data.symbol }} from {{ evt.data.strategy_name }}
+            </span>
+            <span class="log-msg" v-else-if="evt.type === 'risk'">
+              {{ evt.data.decision }} - {{ evt.data.reason || (evt.data.triggered_rules || []).join(', ') }}
+            </span>
+            <span class="log-msg" v-else-if="evt.type === 'intent'">
+              Intent {{ evt.data.status }} for {{ evt.data.symbol }}
+            </span>
+            <span class="log-msg" v-else>
+              {{ JSON.stringify(evt.data).slice(0, 60) }}
+            </span>
+          </div>
+          <div v-if="store.wsDecisionEvents.length === 0" class="empty">Waiting for decision events...</div>
+        </div>
+      </div>
+
       <!-- Log Stream -->
       <div class="card" style="margin-top:16px">
         <div class="card-title" style="display:flex;align-items:center;justify-content:space-between">
@@ -573,7 +604,40 @@ const DashboardPage = defineComponent({
 const PositionsPage = defineComponent({
   name: 'PositionsPage',
   setup() {
-    return { store, fmtUSD, fmtPrice, fmtPct, pnlClass };
+    const selectedPosition = ref(null);
+    const positionDecision = ref(null);
+    const loadingDecision = ref(false);
+
+    async function viewDecision(p) {
+      if (!p.signal_id) {
+        alert('No signal_id associated with this position');
+        return;
+      }
+      selectedPosition.value = p;
+      loadingDecision.value = true;
+      positionDecision.value = null;
+      try {
+        const res = await get('/decisions/traces/' + p.signal_id + '/full');
+        positionDecision.value = res.data || res;
+      } catch (e) {
+        alert('Failed to load decision: ' + e.message);
+      } finally {
+        loadingDecision.value = false;
+      }
+    }
+
+    function closeDecision() {
+      selectedPosition.value = null;
+      positionDecision.value = null;
+    }
+
+    function navigateToDecisions(signalId) {
+      closeDecision();
+      location.hash = '#/decisions';
+      // The DecisionsPage will load and can show the specific trace
+    }
+
+    return { store, fmtUSD, fmtPrice, fmtPct, pnlClass, fmtTime, selectedPosition, positionDecision, loadingDecision, viewDecision, closeDecision, navigateToDecisions };
   },
   template: `
     <div>
@@ -608,7 +672,7 @@ const PositionsPage = defineComponent({
               <tr>
                 <th>Symbol</th><th>Strategy</th><th>Side</th><th>Qty</th>
                 <th>Entry</th><th>Current</th><th>PnL</th><th>PnL %</th>
-                <th>TP</th><th>SL</th><th>Actions</th>
+                <th>Signal ID</th><th>TP</th><th>SL</th><th>Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -621,6 +685,12 @@ const PositionsPage = defineComponent({
                 <td>{{ fmtPrice(p.current_price) }}</td>
                 <td :class="pnlClass(p.unrealized_pnl)">{{ fmtUSD(p.unrealized_pnl) }}</td>
                 <td :class="pnlClass(p.unrealized_pnl)">{{ p.unrealized_pnl_pct || '-' }}</td>
+                <td>
+                  <button v-if="p.signal_id" class="btn btn-ghost btn-sm signal-link" @click="viewDecision(p)" title="View decision trace">
+                    {{ p.signal_id.slice(0, 8) }}...
+                  </button>
+                  <span v-else class="text-muted">-</span>
+                </td>
                 <td>{{ p.bracket && p.bracket.tp_price ? fmtPrice(p.bracket.tp_price) : '-' }}</td>
                 <td>{{ p.bracket && p.bracket.sl_price ? fmtPrice(p.bracket.sl_price) : (p.stop_loss ? fmtPrice(p.stop_loss) : '-') }}</td>
                 <td>
@@ -629,6 +699,71 @@ const PositionsPage = defineComponent({
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- Position Decision Detail Modal -->
+      <div v-if="selectedPosition" class="modal-overlay" @click="closeDecision">
+        <div class="modal-content" @click.stop style="max-width:700px">
+          <div class="modal-header">
+            <h3>Position Decision Trace</h3>
+            <button class="btn btn-ghost" @click="closeDecision">×</button>
+          </div>
+          <div class="modal-body">
+            <div v-if="loadingDecision" class="empty">Loading decision trace...</div>
+            <div v-else-if="!positionDecision" class="empty">No decision data found</div>
+            <div v-else>
+              <!-- Position Info -->
+              <div class="detail-section">
+                <h4>Position Info</h4>
+                <p><strong>Symbol:</strong> {{ selectedPosition.instrument_id }}</p>
+                <p><strong>Strategy:</strong> {{ selectedPosition.strategy_id }}</p>
+                <p><strong>Side:</strong> {{ selectedPosition.side }} | <strong>Qty:</strong> {{ selectedPosition.quantity }}</p>
+                <p><strong>Entry Price:</strong> {{ fmtPrice(selectedPosition.avg_entry_price) }}</p>
+                <p v-if="selectedPosition.signal_id"><strong>Signal ID:</strong> <code>{{ selectedPosition.signal_id }}</code></p>
+              </div>
+
+              <!-- Signal Trace -->
+              <div v-if="positionDecision.signal_trace" class="detail-section">
+                <h4>Signal Generation</h4>
+                <p><strong>Time:</strong> {{ fmtTime(positionDecision.signal_trace.timestamp_ms) }}</p>
+                <p><strong>Direction:</strong> <span class="badge" :class="positionDecision.signal_trace.direction === 'LONG' ? 'long' : 'short'">{{ positionDecision.signal_trace.direction }}</span></p>
+                <p><strong>Source:</strong> {{ positionDecision.signal_trace.source }}</p>
+                <p v-if="positionDecision.signal_trace.reason_text"><strong>Reason:</strong> {{ positionDecision.signal_trace.reason_text }}</p>
+              </div>
+
+              <!-- Risk Check -->
+              <div v-if="positionDecision.risk_check_trace" class="detail-section">
+                <h4>Risk Check</h4>
+                <p>
+                  <strong>Decision:</strong>
+                  <span class="badge" :class="positionDecision.risk_check_trace.final_decision === 'APPROVED' ? 'pass' : (positionDecision.risk_check_trace.final_decision === 'DENIED' ? 'fail' : 'warn')">
+                    {{ positionDecision.risk_check_trace.final_decision }}
+                  </span>
+                </p>
+                <p v-if="positionDecision.risk_check_trace.reject_reason"><strong>Reject Reason:</strong> <span class="text-red">{{ positionDecision.risk_check_trace.reject_reason }}</span></p>
+                <p v-if="positionDecision.risk_check_trace.triggered_rules && positionDecision.risk_check_trace.triggered_rules.length > 0">
+                  <strong>Triggered Rules:</strong>
+                  <span v-for="rule in positionDecision.risk_check_trace.triggered_rules" :key="rule" class="rule-tag tag-fail" style="margin-right:4px">{{ rule }}</span>
+                </p>
+                <p><strong>Original Qty:</strong> {{ positionDecision.risk_check_trace.original_quantity }} → <strong>Final Qty:</strong> {{ positionDecision.risk_check_trace.final_quantity }}</p>
+              </div>
+
+              <!-- Order Intent -->
+              <div v-if="positionDecision.order_intent" class="detail-section">
+                <h4>Order Execution</h4>
+                <p><strong>Intent ID:</strong> {{ positionDecision.order_intent.intent_id }}</p>
+                <p><strong>Status:</strong> <span class="badge" :class="positionDecision.order_intent.status === 'FILLED' ? 'filled' : 'accepted'">{{ positionDecision.order_intent.status }}</span></p>
+                <p><strong>Requested Qty:</strong> {{ positionDecision.order_intent.requested_qty }} | <strong>Approved Qty:</strong> {{ positionDecision.order_intent.approved_qty }}</p>
+                <p v-if="positionDecision.order_intent.entry_price"><strong>Entry Price:</strong> {{ positionDecision.order_intent.entry_price }}</p>
+              </div>
+
+              <!-- Actions -->
+              <div class="detail-section" style="border-top:1px solid var(--border);padding-top:16px;margin-top:16px">
+                <button class="btn btn-primary" @click="navigateToDecisions(selectedPosition.signal_id)">View in Decision Lab →</button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -750,6 +885,11 @@ const DecisionsPage = defineComponent({
     const loading = ref(false);
     const filters = reactive({ symbol: '', strategy: '', limit: 50 });
     const timelineRef = ref(null);
+    const selectedTrace = ref(null);
+
+    function showTraceDetail(trace) {
+      selectedTrace.value = trace;
+    }
 
     async function loadTraces() {
       loading.value = true;
@@ -790,7 +930,7 @@ const DecisionsPage = defineComponent({
       loadStrategyStats();
     });
 
-    return { store, loading, filters, timelineRef, loadTraces, fmtTS, fmtTime };
+    return { store, loading, filters, timelineRef, loadTraces, fmtTS, fmtTime, selectedTrace, showTraceDetail };
   },
   template: `
     <div>
@@ -860,26 +1000,65 @@ const DecisionsPage = defineComponent({
         <div class="table-wrap" v-else>
           <table>
             <thead>
-              <tr><th>Time</th><th>Symbol</th><th>Strategy</th><th>Direction</th><th>Source</th><th>Decision</th><th>Intent Status</th></tr>
+              <tr><th>Time</th><th>Symbol</th><th>Strategy</th><th>Direction</th><th>Decision</th><th>Reject Reason</th><th>Triggered Rules</th><th>Actions</th></tr>
             </thead>
             <tbody>
-              <tr v-for="t in store.decisionTraces" :key="t.trace_id">
+              <tr v-for="t in store.decisionTraces" :key="t.trace_id" :class="{ 'row-highlight': t.decision === 'DENIED' }">
                 <td>{{ fmtTime(t.timestamp_ms) }}</td>
                 <td>{{ t.symbol }}</td>
                 <td>{{ t.strategy_name }}</td>
                 <td><span class="badge" :class="t.direction === 'LONG' ? 'long' : 'short'">{{ t.direction }}</span></td>
-                <td style="color:var(--text-muted)">{{ t.source }}</td>
                 <td>
                   <span v-if="t.decision" class="badge" :class="t.decision === 'APPROVED' ? 'pass' : (t.decision === 'DENIED' ? 'fail' : 'warn')">{{ t.decision }}</span>
                   <span v-else class="text-muted">-</span>
                 </td>
                 <td>
-                  <span v-if="t.intent_status" class="badge" :class="t.intent_status === 'FILLED' ? 'filled' : (t.intent_status === 'FAILED' ? 'fail' : 'accepted')">{{ t.intent_status }}</span>
+                  <span v-if="t.reject_reason" class="text-red text-sm" :title="t.reject_reason">{{ t.reject_reason.length > 30 ? t.reject_reason.substring(0, 30) + '...' : t.reject_reason }}</span>
+                  <span v-else-if="t.decision === 'APPROVED'" class="text-green text-sm">Risk check passed</span>
                   <span v-else class="text-muted">-</span>
+                </td>
+                <td>
+                  <div v-if="t.triggered_rules && t.triggered_rules.length > 0" class="rule-tags">
+                    <span v-for="rule in t.triggered_rules" :key="rule" class="rule-tag" :class="t.decision === 'DENIED' ? 'tag-fail' : 'tag-warn'">{{ rule }}</span>
+                  </div>
+                  <span v-else class="text-muted">-</span>
+                </td>
+                <td>
+                  <button class="btn btn-sm btn-ghost" @click="showTraceDetail(t)">Details</button>
                 </td>
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- Trace Detail Modal -->
+      <div v-if="selectedTrace" class="modal-overlay" @click="selectedTrace = null">
+        <div class="modal-content" @click.stop>
+          <div class="modal-header">
+            <h3>Decision Detail - {{ selectedTrace.trace_id }}</h3>
+            <button class="btn btn-ghost" @click="selectedTrace = null">×</button>
+          </div>
+          <div class="modal-body">
+            <div class="detail-section">
+              <h4>Signal Info</h4>
+              <p><strong>Symbol:</strong> {{ selectedTrace.symbol }} | <strong>Direction:</strong> {{ selectedTrace.direction }}</p>
+              <p><strong>Strategy:</strong> {{ selectedTrace.strategy_name }} | <strong>Source:</strong> {{ selectedTrace.source }}</p>
+              <p><strong>Time:</strong> {{ fmtTime(selectedTrace.timestamp_ms) }}</p>
+            </div>
+            <div class="detail-section">
+              <h4>Risk Decision</h4>
+              <p><strong>Decision:</strong> <span class="badge" :class="selectedTrace.decision === 'APPROVED' ? 'pass' : (selectedTrace.decision === 'DENIED' ? 'fail' : 'warn')">{{ selectedTrace.decision }}</span></p>
+              <p v-if="selectedTrace.reject_reason"><strong>Reason:</strong> <span class="text-red">{{ selectedTrace.reject_reason }}</span></p>
+              <p v-if="selectedTrace.triggered_rules && selectedTrace.triggered_rules.length > 0"><strong>Triggered Rules:</strong> {{ selectedTrace.triggered_rules.join(', ') }}</p>
+            </div>
+            <div v-if="selectedTrace.suggestions && selectedTrace.suggestions.length > 0" class="detail-section">
+              <h4>Suggestions</h4>
+              <ul>
+                <li v-for="(s, idx) in selectedTrace.suggestions" :key="idx">{{ s }}</li>
+              </ul>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1645,16 +1824,70 @@ const app = createApp({
       });
 
       wsManager.onEvent((msg) => {
-        addLog('INFO', '[' + msg.event_type + '] ' + JSON.stringify(msg.data).slice(0, 80));
-        if (msg.event_type === 'alert') {
+        const data = msg.data;
+
+        // Handle decision events
+        if (msg.event_type === 'signal_new') {
+          // New signal generated
+          const signal = {
+            trace_id: data.trace_id,
+            timestamp_ms: data.ts_event,
+            symbol: data.instrument_id,
+            strategy_name: data.strategy_id,
+            direction: data.direction,
+            source: 'INTERNAL',
+            decision: null,
+            intent_status: null,
+            _isNew: true,  // Mark as new for animation
+          };
+          store.decisionTraces.unshift(signal);
+          store.wsDecisionEvents.unshift({ type: 'signal', ts: Date.now(), data: signal });
+          addLog('INFO', `[SIGNAL] ${data.direction} ${data.instrument_id} from ${data.strategy_id}`);
+        }
+        else if (msg.event_type === 'risk_check') {
+          // Risk check completed
+          const trace = store.decisionTraces.find(t => t.trace_id === data.trace_id);
+          if (trace) {
+            trace.decision = data.decision;
+            trace.reject_reason = data.reason;
+            trace.triggered_rules = data.triggered_rules || [];
+          }
+          store.wsDecisionEvents.unshift({ type: 'risk', ts: Date.now(), data: data });
+          const status = data.decision === 'APPROVED' ? 'PASS' : (data.decision === 'DENIED' ? 'FAIL' : 'WARN');
+          addLog('INFO', `[RISK] ${data.decision} - ${data.reason || 'Risk check completed'}`);
+        }
+        else if (msg.event_type === 'intent_update') {
+          // Order intent status changed
+          const trace = store.decisionTraces.find(t => t.trace_id === data.signal_id);
+          if (trace) {
+            trace.intent_status = data.status;
+          }
+          store.wsDecisionEvents.unshift({ type: 'intent', ts: Date.now(), data: data });
+        }
+        else if (msg.event_type === 'order_filled') {
+          fetchOrders();
+          addLog('INFO', `[FILLED] ${data.instrument_id} ${data.side} ${data.filled_qty}`);
+        }
+        else if (msg.event_type === 'order_rejected') {
+          addLog('ERROR', `[ORDER REJECTED] ${data.instrument_id}: ${data.reason}`);
+        }
+        else if (msg.event_type === 'alert') {
           // Add to alerts list
-          const data = msg.data;
           if (data && data.alert_id) {
             const exists = store.alerts.find(a => a.alert_id === data.alert_id);
             if (!exists) store.alerts.unshift(data);
           }
+          addLog('WARN', `[ALERT] ${data.message || data.alert_type}`);
         }
-        if (msg.event_type === 'order_filled') fetchOrders();
+        else {
+          // Unknown event type - log for debugging
+          addLog('DEBUG', `[${msg.event_type}] ${JSON.stringify(data).slice(0, 80)}`);
+        }
+
+        // Keep only last 100 events
+        if (store.wsDecisionEvents.length > 100) {
+          store.wsDecisionEvents = store.wsDecisionEvents.slice(0, 100);
+        }
       });
 
       wsManager.connect();

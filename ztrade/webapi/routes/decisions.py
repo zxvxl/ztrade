@@ -409,6 +409,9 @@ def list_signal_traces(
             "source": trace.source,
             "decision": risk_trace.final_decision if risk_trace else None,
             "intent_status": intent.status.value if intent else None,
+            "reject_reason": risk_trace.reject_reason if risk_trace else None,
+            "triggered_rules": list(risk_trace.triggered_rules) if risk_trace and risk_trace.triggered_rules else [],
+            "suggestions": risk_trace.suggestions if risk_trace else [],
         })
 
     total = len(results)

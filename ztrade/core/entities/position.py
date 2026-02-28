@@ -22,10 +22,11 @@ class Position:
     All price and quantity fields use Decimal. Never float.
     """
 
-    def __init__(self, instrument_id: str, strategy_id: str, opening_fill) -> None:
+    def __init__(self, instrument_id: str, strategy_id: str, opening_fill, signal_id: Optional[str] = None) -> None:
         self._position_id: str = str(uuid.uuid4())
         self._instrument_id: str = instrument_id
         self._strategy_id: str = strategy_id
+        self._signal_id: Optional[str] = signal_id  # Track which signal opened this position
         self._fills: list = []
         self._seen_fill_ids: set[str] = set()  # idempotency guard
         self._quantity: Decimal = Decimal(0)
@@ -95,11 +96,15 @@ class Position:
         instrument_id: str,
         strategy_id: str,
         fills: list,
+        signal_id: Optional[str] = None,
     ) -> Optional["Position"]:
         """Rebuild position from fill event sequence (event sourcing recovery)."""
         if not fills:
             return None
-        pos = cls(instrument_id, strategy_id, fills[0])
+        # Try to get signal_id from first fill if not provided
+        if signal_id is None and fills:
+            signal_id = getattr(fills[0], 'signal_id', None)
+        pos = cls(instrument_id, strategy_id, fills[0], signal_id=signal_id)
         for fill in fills[1:]:
             pos.apply(fill)
         return pos
@@ -141,6 +146,10 @@ class Position:
     @property
     def fills(self) -> list:
         return list(self._fills)
+
+    @property
+    def signal_id(self) -> Optional[str]:
+        return self._signal_id
 
     def __repr__(self) -> str:
         return (

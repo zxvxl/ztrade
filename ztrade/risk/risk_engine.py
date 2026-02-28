@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Optional
 
@@ -51,6 +51,7 @@ from .rules import (
     R9StrategyExposure,
     RiskContext, RuleOutcome,
 )
+from .risk_tracing import RiskTracer, quick_record_risk_decision
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ class RiskEngine:
         min_effective_value: Decimal = MIN_EFFECTIVE_VALUE_USDT,
         default_leverage: int = DEFAULT_LEVERAGE,
         runtime_config=None,
+        decision_store=None,
         *,
         node_id: str = "unknown",
     ) -> None:
@@ -100,6 +102,10 @@ class RiskEngine:
         self._state = EngineState.READY
         self._halted_since_ms: Optional[int] = None
         self._runtime_config = runtime_config  # Optional[RuntimeConfig]
+        self._decision_store = decision_store
+
+        # Initialize risk tracer for decision logging
+        self._tracer = RiskTracer(decision_store)
 
         # Build rule instances (defaults or from runtime_config)
         self._r1 = R1DailyLoss()
@@ -340,20 +346,33 @@ class RiskEngine:
 
         This is also callable directly (useful for testing).
         """
+        # Start tracing for decision logging
+        signal_id = event.event_id if hasattr(event, 'event_id') else str(uuid.uuid4())
+        self._tracer.start_risk_check(signal_id, event.quantity_hint or Decimal(0))
+
         # EXIT signals always pass — pass quantity_hint through (may be None/0;
         # ExecutionEngine will resolve actual qty from the position cache)
         st_value = event.signal_type.value if hasattr(event.signal_type, "value") else str(event.signal_type)
         if st_value == "EXIT":
             qty = event.quantity_hint if event.quantity_hint else Decimal(0)
-            return self._approved(event, qty)
+            decision_event = self._approved(event, qty)
+            self._tracer.complete_risk_check(decision_event, self._get_risk_snapshot())
+            return decision_event
 
         # HALTED blocks all opens
         if self._state == EngineState.HALTED:
-            return self._rejected(
+            decision_event = self._rejected(
                 event,
                 triggered_rules=("R1",),
                 reason="RiskEngine is HALTED (daily loss circuit breaker active)",
             )
+            self._tracer.record_rule_check(
+                signal_id, "R1", "Daily Loss Circuit Breaker", "REJECT",
+                threshold="5%", current_value=str(self._get_daily_loss_pct()),
+                severity="danger"
+            )
+            self._tracer.complete_risk_check(decision_event, self._get_risk_snapshot())
+            return decision_event
 
         ctx = self._build_context(event)
         # Calculate quantity only if stop_loss is provided
@@ -369,11 +388,13 @@ class RiskEngine:
             qty = Decimal(0)
 
         if qty <= 0:
-            return self._rejected(
+            decision_event = self._rejected(
                 event,
                 triggered_rules=(),
                 reason="Calculated quantity is zero or negative",
             )
+            self._tracer.complete_risk_check(decision_event, self._get_risk_snapshot())
+            return decision_event
 
         original_qty = qty
         triggered_rules: list[str] = []
@@ -381,6 +402,15 @@ class RiskEngine:
         # ---- Phase 1: Reject rules ----------------------------------------
         for rule in (self._r1, self._r4, self._r7, self._r9):
             result = rule.check(qty, ctx)
+            # Record rule check for decision logging
+            self._tracer.record_rule_check(
+                signal_id, rule.rule_id, rule.__class__.__name__, result.outcome.value,
+                threshold=getattr(rule, '_limit', None),
+                current_value=self._get_rule_current_value(rule.rule_id, ctx),
+                original_qty=original_qty if result.outcome == RuleOutcome.REDUCE else None,
+                adjusted_qty=result.adjusted_qty if result.outcome == RuleOutcome.REDUCE else None,
+                severity="danger" if result.outcome == RuleOutcome.REJECT else "warning" if result.outcome == RuleOutcome.REDUCE else "info"
+            )
             if result.outcome == RuleOutcome.REJECT:
                 if rule.rule_id == "R1":
                     self._state = EngineState.HALTED
@@ -393,12 +423,14 @@ class RiskEngine:
                         "RiskEngine HALTED by %s: %s", rule.rule_id, result.reason
                     )
                 triggered_rules.append(rule.rule_id)
-                return self._rejected(
+                decision_event = self._rejected(
                     event,
                     triggered_rules=tuple(triggered_rules),
                     reason=result.reason,
                     original_qty=original_qty,
                 )
+                self._tracer.complete_risk_check(decision_event, self._get_risk_snapshot())
+                return decision_event
 
         # ---- Phase 2: Reduction rules -------------------------------------
         for rule in (self._r2, self._r3, self._r5, self._r6):
@@ -407,6 +439,15 @@ class RiskEngine:
                 ctx,
                 # R2 needs stop_loss passed separately
                 **({} if rule.rule_id != "R2" else {"stop_loss": event.stop_loss}),
+            )
+            # Record rule check for decision logging
+            self._tracer.record_rule_check(
+                signal_id, rule.rule_id, rule.__class__.__name__, result.outcome.value,
+                threshold=getattr(rule, '_limit', None),
+                current_value=self._get_rule_current_value(rule.rule_id, ctx),
+                original_qty=qty if result.outcome == RuleOutcome.REDUCE else None,
+                adjusted_qty=result.adjusted_qty if result.outcome == RuleOutcome.REDUCE else None,
+                severity="warning" if result.outcome in (RuleOutcome.REDUCE, RuleOutcome.ALERT) else "info"
             )
             if result.outcome == RuleOutcome.REDUCE:
                 triggered_rules.append(rule.rule_id)
@@ -419,7 +460,7 @@ class RiskEngine:
         # ---- Phase 3: Post-reduction minimum value check ------------------
         notional = qty * ctx.entry_price
         if notional < self._min_effective_value:
-            return self._rejected(
+            decision_event = self._rejected(
                 event,
                 triggered_rules=tuple(triggered_rules),
                 reason=(
@@ -428,18 +469,31 @@ class RiskEngine:
                 ),
                 original_qty=original_qty,
             )
+            self._tracer.complete_risk_check(decision_event, self._get_risk_snapshot())
+            return decision_event
 
         # ---- Phase 4: Alert-only rules ------------------------------------
         r8_result = self._r8.check(qty, ctx)
+        # Record R8 check for decision logging
+        self._tracer.record_rule_check(
+            signal_id, "R8", "Liquidation Distance", r8_result.outcome.value,
+            threshold="20%", current_value=f"{ctx.liquidation_distance_pct:.2%}",
+            severity="warning" if r8_result.outcome == RuleOutcome.ALERT else "info"
+        )
         if r8_result.outcome == RuleOutcome.ALERT:
             logger.warning("R8 alert: %s", r8_result.reason)
             triggered_rules.append("R8")
 
         # ---- Approved -------------------------------------------------------
         if triggered_rules:
-            return self._reduced(event, original_qty=original_qty, adjusted_qty=qty,
+            decision_event = self._reduced(event, original_qty=original_qty, adjusted_qty=qty,
                                  triggered_rules=tuple(triggered_rules))
-        return self._approved(event, qty)
+        else:
+            decision_event = self._approved(event, qty)
+
+        # Complete risk check tracing
+        self._tracer.complete_risk_check(decision_event, self._get_risk_snapshot())
+        return decision_event
 
     # ---- Context builder --------------------------------------------------
 
@@ -486,6 +540,11 @@ class RiskEngine:
         else:
             entry_price = Decimal(0)
 
+        # Calculate liquidation distance for R8
+        liquidation_distance_pct = self._calculate_liquidation_distance(
+            event.instrument_id, entry_price
+        )
+
         return RiskContext(
             entry_price=entry_price,
             instrument_id=event.instrument_id,
@@ -496,9 +555,155 @@ class RiskEngine:
             symbol_daily_pnl=symbol_pnl,
             symbol_position_value=symbol_pos_value,
             same_direction_exposure=same_dir_exposure,
+            liquidation_distance_pct=liquidation_distance_pct,
             signal_qty=event.quantity_hint,
             strategy_id=event.strategy_id,
         )
+
+    def _calculate_liquidation_distance(
+        self, instrument_id: str, current_price: Decimal
+    ) -> Decimal:
+        """Calculate distance to liquidation price as percentage.
+
+        For positions with leverage, returns the percentage distance from
+        current price to the estimated liquidation price.
+
+        Formula:
+            LONG:  liquidation_price = entry_price * (1 - 1/leverage)
+                   distance = (current_price - liquidation_price) / current_price
+            SHORT: liquidation_price = entry_price * (1 + 1/leverage)
+                   distance = (liquidation_price - current_price) / current_price
+
+        Returns:
+            Decimal: Distance percentage (1.0 = 100%, safe). Returns Decimal(1) if
+            no position or no leverage.
+        """
+        if current_price <= 0 or self._default_leverage <= 0:
+            return Decimal(1)
+
+        # Get current position for this instrument
+        positions = self._cache.get_all_positions()
+        position = None
+        position_side = None
+        entry_price = None
+
+        for key, pos in positions.items():
+            pos_instrument = (
+                pos.get("instrument_id", "") if isinstance(pos, dict)
+                else getattr(pos, "instrument_id", "")
+            )
+            if pos_instrument == instrument_id:
+                position = pos
+                # Get side
+                side = (
+                    pos.get("side", "LONG") if isinstance(pos, dict)
+                    else getattr(pos, "side", "LONG")
+                )
+                if hasattr(side, "value"):
+                    side = side.value
+                position_side = str(side)
+
+                # Get avg entry price
+                avg_entry = (
+                    pos.get("avg_entry_price", Decimal(0)) if isinstance(pos, dict)
+                    else getattr(pos, "avg_entry_price", Decimal(0))
+                )
+                entry_price = Decimal(str(avg_entry))
+                break
+
+        # No position = no liquidation risk
+        if position is None or entry_price is None or entry_price <= 0:
+            return Decimal(1)
+
+        # Calculate liquidation price
+        # Assuming maintenance margin rate of 0.5% (typical for 10x leverage)
+        maintenance_margin_rate = Decimal("0.005")
+        effective_leverage = Decimal(self._default_leverage)
+
+        try:
+            if position_side == "LONG":
+                # For LONG: liquidation when margin exhausted
+                # Simplified: liq_price = entry / (1 + 1/leverage - mm_rate)
+                denominator = Decimal(1) + (Decimal(1) / effective_leverage) - maintenance_margin_rate
+                if denominator <= 0:
+                    return Decimal(1)
+                liquidation_price = entry_price / denominator
+
+                # Distance from current to liquidation
+                if current_price <= liquidation_price:
+                    return Decimal(0)  # Already at or past liquidation
+                distance = (current_price - liquidation_price) / current_price
+            else:
+                # For SHORT: liquidation when price rises
+                # Simplified: liq_price = entry / (1 - 1/leverage + mm_rate)
+                denominator = Decimal(1) - (Decimal(1) / effective_leverage) + maintenance_margin_rate
+                if denominator <= 0:
+                    return Decimal(1)
+                liquidation_price = entry_price / denominator
+
+                # Distance from current to liquidation
+                if current_price >= liquidation_price:
+                    return Decimal(0)  # Already at or past liquidation
+                distance = (liquidation_price - current_price) / current_price
+
+            return max(Decimal(0), min(Decimal(1), distance))
+
+        except (ZeroDivisionError, InvalidOperation):
+            return Decimal(1)
+
+    # ---- Decision logging helpers ------------------------------------------
+
+    def _get_risk_snapshot(self) -> dict:
+        """Get current risk metrics snapshot for decision logging."""
+        account = self._cache.get_account()
+        balance = Decimal(str(account.get("balance", "0")))
+        used_margin = Decimal(str(account.get("used_margin", "0")))
+        all_pnl = self._cache.get_all_daily_pnl()
+        account_daily_pnl = sum(all_pnl.values(), Decimal(0))
+
+        if balance <= 0:
+            balance = Decimal(1)  # Avoid division by zero
+
+        return {
+            "account_balance": str(balance),
+            "used_margin": str(used_margin),
+            "margin_usage_pct": str(used_margin / balance),
+            "daily_pnl": str(account_daily_pnl),
+            "daily_pnl_pct": str(account_daily_pnl / balance),
+            "state": self._state.value,
+            "halted": self.is_halted,
+        }
+
+    def _get_daily_loss_pct(self) -> Decimal:
+        """Calculate current daily loss percentage."""
+        account = self._cache.get_account()
+        balance = Decimal(str(account.get("balance", "0")))
+        if balance <= 0:
+            return Decimal(0)
+        all_pnl = self._cache.get_all_daily_pnl()
+        account_daily_pnl = sum(all_pnl.values(), Decimal(0))
+        if account_daily_pnl >= 0:
+            return Decimal(0)
+        return abs(account_daily_pnl) / balance
+
+    def _get_rule_current_value(self, rule_id: str, ctx: RiskContext) -> str:
+        """Get current value for a specific rule for decision logging."""
+        if rule_id == "R1":
+            return f"{self._get_daily_loss_pct():.2%}"
+        elif rule_id in ("R2", "R3", "R4", "R5", "R6"):
+            # Return relevant percentage based on rule
+            if rule_id == "R5":
+                return f"{ctx.used_margin / ctx.account_balance:.2%}" if ctx.account_balance > 0 else "0%"
+            elif rule_id == "R6":
+                return f"{ctx.same_direction_exposure / ctx.account_balance:.2%}" if ctx.account_balance > 0 else "0%"
+            return f"{ctx.symbol_position_value / ctx.account_balance:.2%}" if ctx.account_balance > 0 else "0%"
+        elif rule_id == "R7":
+            return f"{ctx.leverage}x"
+        elif rule_id == "R8":
+            return f"{ctx.liquidation_distance_pct:.2%}"
+        elif rule_id == "R9":
+            return f"{ctx.symbol_position_value / ctx.account_balance:.2%}" if ctx.account_balance > 0 else "0%"
+        return ""
 
     # ---- Event factories --------------------------------------------------
 

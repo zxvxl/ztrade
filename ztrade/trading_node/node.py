@@ -261,12 +261,13 @@ class TradingNode:
             node_id=self._node_id,
         )
 
-        # Risk engine
+        # Risk engine (with decision store for risk check tracing)
         self._risk_engine = RiskEngine(
             clock=self._clock,
             bus=self._bus,
             cache=self._cache,
             runtime_config=self._runtime_config,
+            decision_store=self._decision_store,
             node_id=self._node_id,
         )
 

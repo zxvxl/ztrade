@@ -40,6 +40,7 @@ class OrderInitialized(OrderEvent):
     post_only: bool = False
     bracket_id: Optional[str] = None
     parent_order_id: Optional[str] = None
+    signal_id: Optional[str] = None  # Track which signal generated this order
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,7 @@ class OrderFilled(OrderEvent):
     last_px: Decimal = Decimal(0)
     commission: Decimal = Decimal(0)
     position_id: str = ""
+    signal_id: Optional[str] = None  # Track which signal generated this order
 
 
 @dataclass(frozen=True)

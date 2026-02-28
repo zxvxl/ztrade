@@ -67,6 +67,7 @@ class Order:
         self._avg_px: Decimal = Decimal(0)
         self._total_value: Decimal = Decimal(0)
         self._bracket_id: Optional[str] = init_event.bracket_id
+        self._signal_id: Optional[str] = getattr(init_event, 'signal_id', None)
 
     # -- apply (event sourcing core) ------------------------------------------
 
@@ -165,6 +166,10 @@ class Order:
     @property
     def bracket_id(self) -> Optional[str]:
         return self._bracket_id
+
+    @property
+    def signal_id(self) -> Optional[str]:
+        return self._signal_id
 
     @property
     def events(self) -> list:

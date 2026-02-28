@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from typing import Any, Optional
 
+from ztrade.core.decision_trace import IntentStatus, OrderIntent
 from ztrade.core.events.market import SignalType
 from ztrade.core.events.order import (
     OrderAccepted, OrderCanceled, OrderExpired,
@@ -89,6 +90,9 @@ class ExecutionEngine:
         self._leverage = default_leverage
         self._node_id = node_id
         self._decision_store = decision_store
+
+        # Track active order intents for decision logging
+        self._active_intents: dict[str, OrderIntent] = {}
 
         # Thread pool for non-blocking executor calls (live mode HTTP)
         self._thread_pool = ThreadPoolExecutor(
@@ -313,6 +317,17 @@ class ExecutionEngine:
         coid = f"ORD-{uuid.uuid4().hex[:12]}"
         ts = self._clock.timestamp_ms()
 
+        # Create and save order intent for decision logging
+        intent = self._create_order_intent(
+            signal_id=signal.signal_id if hasattr(signal, 'signal_id') else "",
+            instrument_id=signal.instrument_id,
+            strategy_id=signal.strategy_id,
+            direction=st_value,
+            side=side,
+            qty=qty,
+            client_order_id=coid,
+        )
+
         init = OrderInitialized(
             event_id=str(uuid.uuid4()),
             client_order_id=coid,
@@ -323,8 +338,13 @@ class ExecutionEngine:
             order_type=_MARKET,
             side=side,
             quantity=qty,
+            signal_id=signal.signal_id if hasattr(signal, 'signal_id') else None,
         )
         order = self._processor.process(init)
+
+        # Update intent status to SUBMITTING
+        self._update_intent_status(coid, IntentStatus.SUBMITTING, reason="Order initialized")
+
         logger.info(
             "Order %s created from signal %s: %s %s qty=%s",
             coid, signal.signal_id, side, signal.instrument_id, qty,
@@ -332,4 +352,82 @@ class ExecutionEngine:
         )
 
         # Submit in thread pool to avoid blocking the event bus
-        self._thread_pool.submit(self._submit_with_retry, order)
+        self._thread_pool.submit(self._submit_and_track, order, coid)
+
+    # ---- Order intent logging ---------------------------------------------
+
+    def _create_order_intent(
+        self,
+        signal_id: str,
+        instrument_id: str,
+        strategy_id: str,
+        direction: str,
+        side: str,
+        qty: Decimal,
+        client_order_id: str,
+    ) -> OrderIntent:
+        """Create and save order intent for decision logging."""
+        intent = OrderIntent(
+            intent_id=OrderIntent.generate_id(),
+            signal_id=signal_id,
+            exchange=self._node_id.split("_")[0] if "_" in self._node_id else self._node_id,
+            symbol=instrument_id,
+            direction=direction,
+            action="OPEN" if direction in ("LONG", "SHORT") else "CLOSE",
+            requested_qty=qty,
+            approved_qty=qty,
+            status=IntentStatus.PENDING,
+            parent_order_id=client_order_id,
+            created_at_ms=self._clock.timestamp_ms(),
+            updated_at_ms=self._clock.timestamp_ms(),
+        )
+
+        self._active_intents[client_order_id] = intent
+
+        # Save to decision store
+        if self._decision_store:
+            self._decision_store.save_order_intent(intent, node_id=self._node_id)
+
+        return intent
+
+    def _update_intent_status(
+        self,
+        client_order_id: str,
+        new_status: IntentStatus,
+        reason: str = "",
+    ) -> None:
+        """Update order intent status."""
+        intent = self._active_intents.get(client_order_id)
+        if intent is None:
+            return
+
+        intent.transition_to(
+            new_status=new_status,
+            actor="system",
+            reason=reason,
+            timestamp_ms=self._clock.timestamp_ms(),
+        )
+
+        # Save to decision store
+        if self._decision_store:
+            self._decision_store.save_order_intent(intent, node_id=self._node_id)
+
+        # Clean up if order is closed
+        if intent.is_closed:
+            del self._active_intents[client_order_id]
+
+    def _submit_and_track(self, order, client_order_id: str) -> None:
+        """Submit order with tracking."""
+        try:
+            self._submit_with_retry(order)
+            self._update_intent_status(
+                client_order_id,
+                IntentStatus.SUBMITTED,
+                reason="Order submitted to exchange",
+            )
+        except Exception as e:
+            self._update_intent_status(
+                client_order_id,
+                IntentStatus.REJECTED,
+                reason=f"Submit failed: {e}",
+            )

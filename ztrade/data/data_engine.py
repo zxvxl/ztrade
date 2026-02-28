@@ -15,6 +15,7 @@ Topic naming: events.candle.{instrument_id}.{interval}
 from __future__ import annotations
 
 import logging
+import time
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,11 @@ if TYPE_CHECKING:
     pass
 
 logger = logging.getLogger(__name__)
+
+# Buffer cleanup constants
+_BUFFER_MAX_AGE_MS = 60 * 60 * 1000  # 1 hour
+_BUFFER_CLEANUP_INTERVAL_MS = 5 * 60 * 1000  # 5 minutes
+_MAX_AGG_BUFFERS = 1000  # Maximum number of aggregation buffers
 
 # Aggregation targets: source_interval -> list of target intervals
 # Each target must be a multiple of source and aligned to timestamp boundary
@@ -94,8 +100,9 @@ class DataEngine:
         self._redis = redis_client
 
         # Aggregation buffers: (instrument_id, target_interval) -> partial candle data
-        # Stores: dict with 'open', 'high', 'low', 'close', 'volume', 'ts_open', 'count'
+        # Stores: dict with 'open', 'high', 'low', 'close', 'volume', 'ts_open', 'count', 'last_update_ms'
         self._agg_buffers: dict[tuple[str, str], dict] = {}
+        self._last_cleanup_ms: int = 0
 
     def on_raw_candle(self, event: CandleEvent) -> None:
         """Process an incoming candle (any timeframe).
@@ -168,7 +175,11 @@ class DataEngine:
         # Calculate aligned start time for this candle in target timeframe
         bar_start_ms = _get_bar_start_ms(event.ts_open, target_interval)
 
+        # Check and cleanup stale buffers periodically
+        self._cleanup_stale_buffers()
+
         # Initialize or reset buffer if this is a new bar
+        current_ms = self._clock.timestamp_ms()
         buffer = self._agg_buffers.get(key)
         if buffer is None or buffer["ts_open"] != bar_start_ms:
             buffer = {
@@ -180,6 +191,7 @@ class DataEngine:
                 "ts_open": bar_start_ms,
                 "ts_close": bar_start_ms + interval_ms,
                 "count": 1,
+                "last_update_ms": current_ms,
             }
             self._agg_buffers[key] = buffer
         else:
@@ -189,6 +201,7 @@ class DataEngine:
             buffer["close"] = event.close
             buffer["volume"] += event.volume
             buffer["count"] += 1
+            buffer["last_update_ms"] = current_ms
 
         # Check if bar is complete (close timestamp is on boundary)
         if event.ts_close >= buffer["ts_close"]:
@@ -220,6 +233,53 @@ class DataEngine:
             )
             # Clear buffer for next bar
             del self._agg_buffers[key]
+
+    def _cleanup_stale_buffers(self) -> None:
+        """Remove stale aggregation buffers to prevent memory leaks.
+
+        Buffers are considered stale if:
+        - They haven't been updated for more than _BUFFER_MAX_AGE_MS (1 hour)
+        - Total buffer count exceeds _MAX_AGG_BUFFERS (1000)
+        """
+        current_ms = self._clock.timestamp_ms()
+
+        # Throttle cleanup checks
+        if current_ms - self._last_cleanup_ms < _BUFFER_CLEANUP_INTERVAL_MS:
+            return
+        self._last_cleanup_ms = current_ms
+
+        # Find stale buffers
+        stale_keys = []
+        for key, buffer in self._agg_buffers.items():
+            last_update = buffer.get("last_update_ms", 0)
+            if current_ms - last_update > _BUFFER_MAX_AGE_MS:
+                stale_keys.append(key)
+
+        # Remove stale buffers
+        for key in stale_keys:
+            instrument_id, interval = key
+            logger.warning(
+                "Removing stale aggregation buffer for %s %s (no data for >1 hour)",
+                instrument_id, interval
+            )
+            del self._agg_buffers[key]
+
+        # If still too many buffers, remove oldest ones
+        if len(self._agg_buffers) > _MAX_AGG_BUFFERS:
+            # Sort by last_update_ms and remove oldest
+            sorted_buffers = sorted(
+                self._agg_buffers.items(),
+                key=lambda x: x[1].get("last_update_ms", 0)
+            )
+            # Remove oldest 20% to make room
+            num_to_remove = len(sorted_buffers) // 5
+            for key, _ in sorted_buffers[:num_to_remove]:
+                instrument_id, interval = key
+                logger.warning(
+                    "Removing oldest aggregation buffer for %s %s (buffer limit exceeded)",
+                    instrument_id, interval
+                )
+                del self._agg_buffers[key]
 
     def get_latest_candle_ts(self, instrument_id: str, interval: str = "1m") -> int | None:
         """Return ts_close of the latest candle for the given instrument (from L1).

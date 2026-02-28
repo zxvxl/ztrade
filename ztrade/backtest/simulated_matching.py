@@ -186,6 +186,7 @@ class BacktestExecutor(IExecutor):
             last_px=fill_px,
             commission=commission,
             position_id="",
+            signal_id=getattr(order, 'signal_id', None),
         )
         self._processor.process(filled)
         logger.debug(
