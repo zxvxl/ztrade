@@ -48,7 +48,7 @@ class SignalEvent:
     strategy_id: str
     instrument_id: str
     signal_type: SignalType
-    stop_loss: Decimal
+    stop_loss: Optional[Decimal] = None
     ts_event: int
     take_profit: Optional[Decimal] = None
     quantity_hint: Optional[Decimal] = None  # Suggested qty, may be adjusted by risk

@@ -37,7 +37,7 @@ class PositionSizer:
         self,
         balance: Decimal,
         entry_price: Decimal,
-        stop_loss: Decimal,
+        stop_loss: Optional[Decimal],
         risk_pct: Optional[Decimal] = None,
     ) -> Optional[Decimal]:
         """Calculate position size.
@@ -54,7 +54,7 @@ class PositionSizer:
         """
         pct = risk_pct if risk_pct is not None else self._default_risk_pct
 
-        if balance <= 0 or entry_price <= 0:
+        if balance <= 0 or entry_price <= 0 or stop_loss is None:
             return None
 
         price_risk = abs(entry_price - stop_loss)

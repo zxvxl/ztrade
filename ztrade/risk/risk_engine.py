@@ -356,11 +356,17 @@ class RiskEngine:
             )
 
         ctx = self._build_context(event)
-        qty = event.quantity_hint or self._sizer.calculate(
-            balance=ctx.account_balance,
-            entry_price=ctx.entry_price,
-            stop_loss=event.stop_loss,
-        ) or Decimal(0)
+        # Calculate quantity only if stop_loss is provided
+        if event.quantity_hint:
+            qty = event.quantity_hint
+        elif event.stop_loss:
+            qty = self._sizer.calculate(
+                balance=ctx.account_balance,
+                entry_price=ctx.entry_price,
+                stop_loss=event.stop_loss,
+            ) or Decimal(0)
+        else:
+            qty = Decimal(0)
 
         if qty <= 0:
             return self._rejected(

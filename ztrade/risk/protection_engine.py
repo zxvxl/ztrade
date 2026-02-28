@@ -63,6 +63,16 @@ class StopStatus(str, Enum):
     CANCELED = "CANCELED"
 
 
+class TakeProfitStatus(str, Enum):
+    """Take profit order status."""
+    PENDING = "PENDING"
+    ACTIVE = "ACTIVE"
+    TRIGGERED = "TRIGGERED"
+    FAILED = "FAILED"
+    CANCELED = "CANCELED"
+    NONE = "NONE"  # No TP set
+
+
 @dataclass
 class Protection:
     """Per-position protection record."""
@@ -82,6 +92,7 @@ class Protection:
     # Take profit (optional)
     take_profit_price: Optional[Decimal] = None
     take_profit_order_id: Optional[str] = None
+    take_profit_status: TakeProfitStatus = TakeProfitStatus.NONE
 
     # Retry tracking
     retry_count: int = 0
@@ -163,6 +174,7 @@ class ProtectionEngine:
             quantity=quantity,
             stop_price=stop_price,
             take_profit_price=take_profit_price,
+            take_profit_status=TakeProfitStatus.PENDING if take_profit_price else TakeProfitStatus.NONE,
             submitted_at_ms=self._clock.timestamp_ms(),
         )
         self._protections[position_id] = prot
@@ -205,7 +217,8 @@ class ProtectionEngine:
                 "sl_order_id": prot.stop_order_id or "",
                 "sl_status": prot.stop_status.value,
                 "tp_price": str(prot.take_profit_price) if prot.take_profit_price else "",
-                "tp_status": "N/A",
+                "tp_order_id": prot.take_profit_order_id or "",
+                "tp_status": prot.take_profit_status.value,
                 "local_monitoring": prot.local_monitoring,
             })
         return results
@@ -225,6 +238,7 @@ class ProtectionEngine:
                 )
             prot.take_profit_order_id = None
         prot.take_profit_price = None
+        prot.take_profit_status = TakeProfitStatus.CANCELED
         prot.touch()
         self._sync_bracket_to_redis(prot)
         self._sync_bracket_to_store(prot)
@@ -480,7 +494,7 @@ class ProtectionEngine:
             "sl_status": prot.stop_status.value,
             "tp_price": str(prot.take_profit_price) if prot.take_profit_price else "",
             "tp_order_id": prot.take_profit_order_id or "",
-            "tp_status": "N/A",
+            "tp_status": prot.take_profit_status.value,
         }
         try:
             self._redis.hset(key, mapping=data)

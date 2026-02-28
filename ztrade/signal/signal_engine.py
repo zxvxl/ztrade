@@ -149,13 +149,15 @@ class SignalEngine:
         *,
         node_id: str = "unknown",
         decision_store: Optional[DecisionStore] = None,
+        risk_engine=None,
+        portfolio=None,
     ) -> None:
         self._clock = clock
         self._bus = bus
         self._cache = cache
         self._node_id = node_id
         self._decision_store = decision_store
-        self._filter_chain = FilterChain()
+        self._filter_chain = FilterChain(risk_engine=risk_engine, portfolio=portfolio)
         self._paused = False
         self._in_risk_callback = False
         # strategy_id -> strategy instance

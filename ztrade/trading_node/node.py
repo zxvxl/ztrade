@@ -270,13 +270,15 @@ class TradingNode:
             node_id=self._node_id,
         )
 
-        # Signal engine
+        # Signal engine (with RiskEngine and Portfolio for R0 filter chain)
         self._signal_engine = SignalEngine(
             clock=self._clock,
             bus=self._bus,
             cache=self._cache,
             node_id=self._node_id,
             decision_store=self._decision_store,
+            risk_engine=self._risk_engine,
+            portfolio=self._portfolio,
         )
 
         # ── Executor: use registry — zero changes needed when adding new exchanges ──
