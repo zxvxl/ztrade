@@ -336,13 +336,23 @@ class TradingNode:
             bus=self._bus,
             cache=self._cache,
             execution_engine=self._execution_engine,
+            node_id=self._node_id,
+            redis_client=self._redis,
+            decision_store=self._decision_store,
         )
         logger.info("[Stage 4] ProtectionEngine initialised")
+
+        # Audit logger (JSONL file for command traceability)
+        from ztrade.infra.audit_logger import AuditLogger
+        self._audit_logger = AuditLogger(
+            log_dir="data/audit_logs", node_id=self._node_id,
+        )
 
         # Command handler
         self._command_handler = CommandHandler(
             node_id=self._node_id,
             redis_client=self._redis,
+            audit_logger=self._audit_logger,
         )
         self._register_commands()
 
@@ -485,14 +495,15 @@ class TradingNode:
     def _register_commands(self) -> None:
         from ztrade.infra.command_handler import (
             CMD_PAUSE, CMD_RESUME, CMD_RESTART, CMD_SHUTDOWN,
+            CMD_CLOSE_POSITION, CMD_STOP_STRATEGY,
         )
 
         self._command_handler.register(CMD_SHUTDOWN, self._cmd_shutdown)
         self._command_handler.register(CMD_RESTART, self._cmd_restart)
         self._command_handler.register(CMD_PAUSE, self._cmd_pause)
         self._command_handler.register(CMD_RESUME, self._cmd_resume)
-        self._command_handler.register("CLOSE_POSITION", self._cmd_close_position)
-        self._command_handler.register("STOP_STRATEGY", self._cmd_stop_strategy)
+        self._command_handler.register(CMD_CLOSE_POSITION, self._cmd_close_position)
+        self._command_handler.register(CMD_STOP_STRATEGY, self._cmd_stop_strategy)
 
     def _cmd_shutdown(self, cmd: dict) -> None:
         logger.info("Received SHUTDOWN command")
@@ -515,14 +526,19 @@ class TradingNode:
             self._signal_engine.resume()
 
     def _cmd_close_position(self, cmd: dict) -> None:
-        instrument_id = cmd.get("instrument_id", "")
-        strategy_id = cmd.get("strategy_id")
+        """Handle CLOSE_POSITION command. Reads from payload or top-level (compat)."""
+        payload = cmd.get("payload", cmd)
+        instrument_id = payload.get("instrument_id", "")
+        strategy_id = payload.get("strategy_id")
         reason = cmd.get("reason", "manual")
         logger.info(
-            "Received CLOSE_POSITION command: %s strategy=%s reason=%s",
-            instrument_id, strategy_id, reason,
+            "Received CLOSE_POSITION command: %s strategy=%s reason=%s (actor=%s)",
+            instrument_id, strategy_id, reason, cmd.get("actor", "system"),
         )
-        if self._execution_engine and instrument_id:
+        if not instrument_id:
+            logger.warning("CLOSE_POSITION: missing instrument_id")
+            return
+        if self._execution_engine:
             self._execution_engine.close_position(
                 instrument_id=instrument_id,
                 strategy_id=strategy_id,
@@ -530,10 +546,21 @@ class TradingNode:
             )
 
     def _cmd_stop_strategy(self, cmd: dict) -> None:
-        strategy_id = cmd.get("strategy_id", "")
-        logger.info("Received STOP_STRATEGY command: %s", strategy_id)
-        if self._signal_engine and strategy_id:
-            self._signal_engine.unregister_strategy(strategy_id)
+        """Handle STOP_STRATEGY command. Reads from payload or top-level (compat)."""
+        payload = cmd.get("payload", cmd)
+        strategy_id = payload.get("strategy_id", "")
+        logger.info(
+            "Received STOP_STRATEGY command: %s (actor=%s)",
+            strategy_id, cmd.get("actor", "system"),
+        )
+        if not strategy_id:
+            logger.warning("STOP_STRATEGY: missing strategy_id")
+            return
+        if self._signal_engine:
+            if hasattr(self._signal_engine, "stop_strategy"):
+                self._signal_engine.stop_strategy(strategy_id)
+            else:
+                self._signal_engine.unregister_strategy(strategy_id)
 
     # ---- Background threads -----------------------------------------------
 

@@ -22,13 +22,14 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from ztrade.webapi.auth import verify_api_key
 from ztrade.webapi.routes import nodes, positions, orders, risk, backtest, webhook, ws, ai, config, trades, decisions
+from ztrade.webapi.routes import alerts, strategy, market, audit
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +72,32 @@ app.include_router(ai.router,        prefix=_API_PREFIX, dependencies=_auth_deps
 app.include_router(config.router,    prefix=_API_PREFIX, dependencies=_auth_deps)
 app.include_router(trades.router,     prefix=_API_PREFIX, dependencies=_auth_deps)
 app.include_router(decisions.router,  prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(alerts.router,    prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(strategy.router,  prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(market.router,    prefix=_API_PREFIX, dependencies=_auth_deps)
+app.include_router(audit.router,     prefix=_API_PREFIX, dependencies=_auth_deps)
 app.include_router(ws.router)         # WebSocket at /ws
+
+
+# ---------------------------------------------------------------------------
+# Exception handlers — uniform {code, message, data} envelope
+# ---------------------------------------------------------------------------
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"code": exc.status_code, "message": exc.detail, "data": None},
+    )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error("Unhandled exception: %s", exc, exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={"code": 500, "message": str(exc), "data": None},
+    )
 
 
 # Serve admin frontend

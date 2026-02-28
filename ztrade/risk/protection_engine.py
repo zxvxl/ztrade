@@ -31,7 +31,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Optional, TYPE_CHECKING
 
-from ztrade.core.events.position import PositionClosed, PositionOpened
+from ztrade.core.events.position import PositionChanged, PositionClosed, PositionOpened
 from ztrade.core.events.market import CandleEvent
 from ztrade.core.events.order import OrderAccepted, OrderFilled
 from ztrade.core.events.system import AlertEvent, AlertLevel
@@ -40,6 +40,7 @@ from ztrade.infra.cache import Cache
 
 if TYPE_CHECKING:
     from ztrade.execution.execution_engine import ExecutionEngine
+    from ztrade.infra.decision_store import DecisionStore
 
 logger = logging.getLogger(__name__)
 
@@ -113,11 +114,17 @@ class ProtectionEngine:
         bus: IMessageBus,
         cache: Cache,
         execution_engine: "ExecutionEngine",
+        node_id: str = "unknown",
+        redis_client=None,
+        decision_store: Optional["DecisionStore"] = None,
     ) -> None:
         self._clock = clock
         self._bus = bus
         self._cache = cache
         self._exec = execution_engine
+        self._node_id = node_id
+        self._redis = redis_client
+        self._store = decision_store
 
         # position_id → Protection
         self._protections: dict[str, Protection] = {}
@@ -129,7 +136,7 @@ class ProtectionEngine:
         self._bus.subscribe("events.order.*", self._on_order_event)
         self._bus.subscribe("events.candle.*", self._on_candle)
 
-        logger.info("ProtectionEngine initialized")
+        logger.info("ProtectionEngine initialized (node_id=%s)", node_id)
 
     # ---- Public API -------------------------------------------------------
 
@@ -160,6 +167,8 @@ class ProtectionEngine:
         )
         self._protections[position_id] = prot
         self._submit_stop(prot)
+        self._sync_bracket_to_redis(prot)
+        self._sync_bracket_to_store(prot)
 
     def update_stop_price(self, position_id: str, new_stop_price: Decimal) -> None:
         """Modify stop price: cancel existing order + submit new one."""
@@ -176,9 +185,50 @@ class ProtectionEngine:
         prot.submitted_at_ms = self._clock.timestamp_ms()
         prot.touch()
         self._submit_stop(prot)
+        self._sync_bracket_to_redis(prot)
+        self._sync_bracket_to_store(prot)
 
     def get_protection(self, position_id: str) -> Optional[Protection]:
         return self._protections.get(position_id)
+
+    def get_all_brackets(self) -> list[dict]:
+        """Return all active bracket protections for WebAPI."""
+        results = []
+        for prot in self._protections.values():
+            if prot.stop_status in (StopStatus.TRIGGERED, StopStatus.CANCELED):
+                continue
+            results.append({
+                "position_id": prot.position_id,
+                "instrument_id": prot.instrument_id,
+                "direction": prot.direction,
+                "sl_price": str(prot.stop_price),
+                "sl_order_id": prot.stop_order_id or "",
+                "sl_status": prot.stop_status.value,
+                "tp_price": str(prot.take_profit_price) if prot.take_profit_price else "",
+                "tp_status": "N/A",
+                "local_monitoring": prot.local_monitoring,
+            })
+        return results
+
+    def cancel_tp(self, position_id: str) -> None:
+        """Cancel take-profit order for a position (e.g. partial close)."""
+        prot = self._protections.get(position_id)
+        if prot is None:
+            return
+        if prot.take_profit_order_id:
+            try:
+                self._exec.cancel_order(prot.take_profit_order_id)
+            except Exception:
+                logger.warning(
+                    "Failed to cancel TP order %s for position %s",
+                    prot.take_profit_order_id, position_id, exc_info=True,
+                )
+            prot.take_profit_order_id = None
+        prot.take_profit_price = None
+        prot.touch()
+        self._sync_bracket_to_redis(prot)
+        self._sync_bracket_to_store(prot)
+        logger.info("TP cancelled for position %s", position_id)
 
     # ---- Event handlers ---------------------------------------------------
 
@@ -195,6 +245,20 @@ class ProtectionEngine:
                     event.instrument_id, event.position_id,
                 )
 
+        elif isinstance(event, PositionChanged):
+            prot = self._protections.get(event.position_id)
+            if prot is None:
+                return
+            new_qty = event.quantity
+            if new_qty != prot.quantity:
+                logger.info(
+                    "Position %s quantity changed: %s -> %s, updating protection",
+                    event.position_id, prot.quantity, new_qty,
+                )
+                prot.quantity = new_qty
+                if prot.stop_status == StopStatus.ACTIVE and prot.stop_order_id:
+                    self._cancel_and_resubmit_stop(prot)
+
         elif isinstance(event, PositionClosed):
             self._cleanup(event.position_id)
 
@@ -207,6 +271,8 @@ class ProtectionEngine:
                     prot.stop_status = StopStatus.ACTIVE
                     prot.exchange_confirmed = True
                     prot.touch()
+                    self._sync_bracket_to_redis(prot)
+                    self._sync_bracket_to_store(prot)
                     logger.debug(
                         "Stop order confirmed for position %s (SL@%s)",
                         pos_id, prot.stop_price,
@@ -219,6 +285,8 @@ class ProtectionEngine:
                 if prot:
                     prot.stop_status = StopStatus.TRIGGERED
                     prot.touch()
+                    self._sync_bracket_to_redis(prot)
+                    self._sync_bracket_to_store(prot)
                     logger.info(
                         "Stop triggered for position %s at %s",
                         pos_id, event.last_px,
@@ -248,6 +316,9 @@ class ProtectionEngine:
             # Local monitoring trigger
             if prot.local_monitoring or prot.stop_status == StopStatus.FAILED:
                 self._check_local_trigger(prot, event.close)
+
+            # Update distance percentages to Redis
+            self._sync_distances_to_redis(prot, event.close)
 
     # ---- Internal helpers -------------------------------------------------
 
@@ -295,6 +366,9 @@ class ProtectionEngine:
         prot.local_monitoring = True
         prot.touch()
 
+        self._sync_bracket_to_redis(prot)
+        self._sync_bracket_to_store(prot)
+
         alert = AlertEvent(
             alert_id=str(uuid.uuid4()),
             level=AlertLevel.CRITICAL,
@@ -338,6 +412,8 @@ class ProtectionEngine:
                 prot.stop_status = StopStatus.TRIGGERED
                 prot.local_monitoring = False
                 prot.touch()
+                self._sync_bracket_to_redis(prot)
+                self._sync_bracket_to_store(prot)
             except Exception:
                 logger.critical(
                     "LOCAL MARKET CLOSE FAILED for position %s!",
@@ -347,12 +423,135 @@ class ProtectionEngine:
     def _cleanup(self, position_id: str) -> None:
         """Remove protection after position is closed."""
         prot = self._protections.pop(position_id, None)
-        if prot and prot.stop_order_id:
+        if prot is None:
+            return
+
+        # Cancel residual SL order
+        if prot.stop_order_id:
             self._stop_order_index.pop(prot.stop_order_id, None)
-            # Cancel any still-pending stop order
             if prot.stop_status in (StopStatus.PENDING, StopStatus.ACTIVE):
                 try:
                     self._exec.cancel_order(prot.stop_order_id)
                 except Exception:
                     pass
+
+        # Cancel residual TP order
+        if prot.take_profit_order_id:
+            try:
+                self._exec.cancel_order(prot.take_profit_order_id)
+            except Exception:
+                pass
+
+        # Clean up Redis bracket key
+        self._delete_bracket_from_redis(position_id)
+
         logger.debug("Protection cleaned up for position %s", position_id)
+
+    def _cancel_and_resubmit_stop(self, prot: Protection) -> None:
+        """Cancel old SL order and resubmit with updated quantity."""
+        if prot.stop_order_id:
+            try:
+                self._exec.cancel_order(prot.stop_order_id)
+            except Exception:
+                pass
+            self._stop_order_index.pop(prot.stop_order_id, None)
+
+        prot.stop_status = StopStatus.PENDING
+        prot.stop_order_id = None
+        prot.exchange_confirmed = False
+        prot.retry_count = 0
+        prot.submitted_at_ms = self._clock.timestamp_ms()
+        prot.touch()
+        self._submit_stop(prot)
+        self._sync_bracket_to_redis(prot)
+        self._sync_bracket_to_store(prot)
+
+    # ---- Redis sync -------------------------------------------------------
+
+    def _sync_bracket_to_redis(self, prot: Protection) -> None:
+        """Sync bracket state to Redis HASH bracket:{node_id}:{position_id}."""
+        if self._redis is None:
+            return
+        from ztrade.infra.cache import CacheKey
+        key = CacheKey.bracket(self._node_id, prot.position_id)
+        data = {
+            "sl_price": str(prot.stop_price),
+            "sl_order_id": prot.stop_order_id or "",
+            "sl_status": prot.stop_status.value,
+            "tp_price": str(prot.take_profit_price) if prot.take_profit_price else "",
+            "tp_order_id": prot.take_profit_order_id or "",
+            "tp_status": "N/A",
+        }
+        try:
+            self._redis.hset(key, mapping=data)
+        except Exception:
+            logger.warning("Failed to sync bracket to Redis for %s", prot.position_id, exc_info=True)
+
+    def _sync_distances_to_redis(self, prot: Protection, current_price: Decimal) -> None:
+        """Update distance percentages to Redis."""
+        if self._redis is None or current_price <= 0:
+            return
+
+        from ztrade.infra.cache import CacheKey
+        data: dict[str, str] = {}
+
+        if prot.stop_price and prot.stop_price > 0:
+            if prot.direction == "LONG":
+                data["current_distance_sl_pct"] = str(
+                    round(float((current_price - prot.stop_price) / current_price * 100), 2)
+                )
+            else:
+                data["current_distance_sl_pct"] = str(
+                    round(float((prot.stop_price - current_price) / current_price * 100), 2)
+                )
+
+        if prot.take_profit_price and prot.take_profit_price > 0:
+            if prot.direction == "LONG":
+                data["current_distance_tp_pct"] = str(
+                    round(float((prot.take_profit_price - current_price) / current_price * 100), 2)
+                )
+            else:
+                data["current_distance_tp_pct"] = str(
+                    round(float((current_price - prot.take_profit_price) / current_price * 100), 2)
+                )
+
+        if data:
+            key = CacheKey.bracket(self._node_id, prot.position_id)
+            try:
+                self._redis.hset(key, mapping=data)
+            except Exception:
+                logger.warning("Failed to sync distances to Redis for %s", prot.position_id, exc_info=True)
+
+    def _delete_bracket_from_redis(self, position_id: str) -> None:
+        """Delete bracket Redis key on cleanup."""
+        if self._redis is None:
+            return
+        from ztrade.infra.cache import CacheKey
+        key = CacheKey.bracket(self._node_id, position_id)
+        try:
+            self._redis.delete(key)
+        except Exception:
+            logger.warning("Failed to delete bracket key from Redis for %s", position_id, exc_info=True)
+
+    # ---- DecisionStore sync -----------------------------------------------
+
+    def _sync_bracket_to_store(self, prot: Protection) -> None:
+        """Sync bracket state to DecisionStore bracket_orders table."""
+        if self._store is None:
+            return
+        from ztrade.core.decision_trace import BracketOrderStatus
+        status = BracketOrderStatus(
+            parent_order_id=prot.stop_order_id or prot.position_id,
+            tp_order_id=prot.take_profit_order_id,
+            sl_order_id=prot.stop_order_id,
+            tp_price=prot.take_profit_price,
+            sl_price=prot.stop_price,
+            tp_status=None,
+            sl_status=prot.stop_status.value,
+            triggered_order="SL" if prot.stop_status == StopStatus.TRIGGERED else None,
+            updated_at_ms=self._clock.timestamp_ms(),
+        )
+        try:
+            self._store.save_bracket_status(status)
+        except Exception:
+            logger.error("Failed to save bracket_orders for %s", prot.position_id, exc_info=True)

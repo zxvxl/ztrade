@@ -17,15 +17,26 @@ from ztrade.webapi.schemas import ConnectionSnapshot, NodeStatus
 
 _redis_client: Optional[Any] = None
 _node_registry: dict[str, Any] = {}   # node_id -> TradingNode instance
+_decision_store: Optional[Any] = None
+_audit_logger: Optional[Any] = None
 
 
-def configure(redis_client: Optional[Any] = None, nodes: Optional[dict] = None) -> None:
+def configure(
+    redis_client: Optional[Any] = None,
+    nodes: Optional[dict] = None,
+    decision_store: Optional[Any] = None,
+    audit_logger: Optional[Any] = None,
+) -> None:
     """Inject dependencies at startup."""
-    global _redis_client, _node_registry
+    global _redis_client, _node_registry, _decision_store, _audit_logger
     if redis_client is not None:
         _redis_client = redis_client
     if nodes:
         _node_registry.update(nodes)
+    if decision_store is not None:
+        _decision_store = decision_store
+    if audit_logger is not None:
+        _audit_logger = audit_logger
 
 
 def register_node(node_id: str, node: Any) -> None:
@@ -47,6 +58,14 @@ def get_redis() -> Optional[Any]:
 
 def get_registry() -> dict[str, Any]:
     return _node_registry
+
+
+def get_decision_store() -> Optional[Any]:
+    return _decision_store
+
+
+def get_audit_logger() -> Optional[Any]:
+    return _audit_logger
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +96,7 @@ def _redis_node_status(redis, node_id: str) -> Optional[NodeStatus]:
         exchange = node_id.rsplit("_", 1)[0] if "_" in node_id else node_id
         return NodeStatus(
             exchange=exchange,
+            node_id=node_id,
             state=decoded.get("state", "UNKNOWN"),
             mode=decoded.get("mode", "unknown"),
             connections=snap,
@@ -108,6 +128,7 @@ def list_nodes() -> list[NodeStatus]:
         exchange = node_id.rsplit("_", 1)[0] if "_" in node_id else node_id
         statuses.append(NodeStatus(
             exchange=exchange,
+            node_id=node_id,
             state=node.state.value,
             mode=getattr(node, "_mode", "unknown"),
             connections=snap,
