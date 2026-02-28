@@ -58,6 +58,9 @@ class RiskContext:
     # Optional: signal's suggested quantity (before any risk adjustment)
     signal_qty: Optional[Decimal] = None
 
+    # Strategy that generated the signal
+    strategy_id: str = ""
+
 
 class BaseRule:
     """Abstract base for risk rules."""

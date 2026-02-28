@@ -95,6 +95,7 @@ class TradingNode:
         self._protection_engine = None
         self._md_adapter = None       # OKX/live market data adapter
         self._runtime_config = None   # RuntimeConfig for hot-reload
+        self._decision_store = None   # DecisionStore for traceability
 
         # Background threads
         self._heartbeat_thread: Optional[threading.Thread] = None
@@ -253,12 +254,20 @@ class TradingNode:
         # Portfolio
         self._portfolio = Portfolio(clock=self._clock, bus=self._bus, cache=self._cache)
 
+        # Decision store (SQLite WAL — used by Signal, Risk, Execution engines)
+        from ztrade.infra.decision_store import DecisionStore
+        self._decision_store = DecisionStore(
+            db_path=f"data/decisions_{self._node_id}.db",
+            node_id=self._node_id,
+        )
+
         # Risk engine
         self._risk_engine = RiskEngine(
             clock=self._clock,
             bus=self._bus,
             cache=self._cache,
             runtime_config=self._runtime_config,
+            node_id=self._node_id,
         )
 
         # Signal engine
@@ -266,6 +275,8 @@ class TradingNode:
             clock=self._clock,
             bus=self._bus,
             cache=self._cache,
+            node_id=self._node_id,
+            decision_store=self._decision_store,
         )
 
         # ── Executor: use registry — zero changes needed when adding new exchanges ──
@@ -314,6 +325,8 @@ class TradingNode:
             cache=self._cache,
             executor=executor,
             processor=order_processor,
+            node_id=self._node_id,
+            decision_store=self._decision_store,
         )
 
         # Protection engine (dual-layer stop loss)
@@ -478,6 +491,8 @@ class TradingNode:
         self._command_handler.register(CMD_RESTART, self._cmd_restart)
         self._command_handler.register(CMD_PAUSE, self._cmd_pause)
         self._command_handler.register(CMD_RESUME, self._cmd_resume)
+        self._command_handler.register("CLOSE_POSITION", self._cmd_close_position)
+        self._command_handler.register("STOP_STRATEGY", self._cmd_stop_strategy)
 
     def _cmd_shutdown(self, cmd: dict) -> None:
         logger.info("Received SHUTDOWN command")
@@ -498,6 +513,27 @@ class TradingNode:
         logger.info("Received RESUME command — resuming signal generation")
         if self._signal_engine:
             self._signal_engine.resume()
+
+    def _cmd_close_position(self, cmd: dict) -> None:
+        instrument_id = cmd.get("instrument_id", "")
+        strategy_id = cmd.get("strategy_id")
+        reason = cmd.get("reason", "manual")
+        logger.info(
+            "Received CLOSE_POSITION command: %s strategy=%s reason=%s",
+            instrument_id, strategy_id, reason,
+        )
+        if self._execution_engine and instrument_id:
+            self._execution_engine.close_position(
+                instrument_id=instrument_id,
+                strategy_id=strategy_id,
+                reason=reason,
+            )
+
+    def _cmd_stop_strategy(self, cmd: dict) -> None:
+        strategy_id = cmd.get("strategy_id", "")
+        logger.info("Received STOP_STRATEGY command: %s", strategy_id)
+        if self._signal_engine and strategy_id:
+            self._signal_engine.unregister_strategy(strategy_id)
 
     # ---- Background threads -----------------------------------------------
 

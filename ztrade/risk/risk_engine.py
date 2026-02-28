@@ -32,6 +32,7 @@ HALTED state:
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from decimal import Decimal
 from enum import Enum
@@ -39,6 +40,7 @@ from typing import Optional
 
 from ztrade.core.events.market import SignalEvent, SignalType
 from ztrade.core.events.risk import RiskDecision, RiskDecisionEvent, RiskSnapshot
+from ztrade.core.events.system import AlertEvent, AlertLevel
 from ztrade.core.interfaces import IClock, IMessageBus
 from ztrade.infra.cache import Cache
 
@@ -46,6 +48,7 @@ from .position_sizer import PositionSizer
 from .rules import (
     R1DailyLoss, R2SingleRisk, R3SymbolPosition, R4SymbolDailyLoss,
     R5Margin, R6SameDirection, R7Leverage, R8Liquidation,
+    R9StrategyExposure,
     RiskContext, RuleOutcome,
 )
 
@@ -84,14 +87,18 @@ class RiskEngine:
         min_effective_value: Decimal = MIN_EFFECTIVE_VALUE_USDT,
         default_leverage: int = DEFAULT_LEVERAGE,
         runtime_config=None,
+        *,
+        node_id: str = "unknown",
     ) -> None:
         self._clock = clock
         self._bus = bus
         self._cache = cache
+        self._node_id = node_id
         self._sizer = sizer or PositionSizer()
         self._min_effective_value = min_effective_value
         self._default_leverage = default_leverage
         self._state = EngineState.READY
+        self._halted_since_ms: Optional[int] = None
         self._runtime_config = runtime_config  # Optional[RuntimeConfig]
 
         # Build rule instances (defaults or from runtime_config)
@@ -103,6 +110,7 @@ class RiskEngine:
         self._r6 = R6SameDirection()
         self._r7 = R7Leverage()
         self._r8 = R8Liquidation()
+        self._r9 = R9StrategyExposure()
         if runtime_config is not None:
             self.update_params()
 
@@ -124,8 +132,15 @@ class RiskEngine:
 
     def reset_daily_state(self) -> None:
         """Reset HALTED state and daily PnL counters (call at 00:00 UTC)."""
+        was_halted = self._state == EngineState.HALTED
         self._state = EngineState.READY
+        self._halted_since_ms = None
         self._cache.reset_daily_pnl()
+        if was_halted:
+            self._publish_alert(
+                AlertLevel.INFO,
+                "RiskEngine daily reset: HALTED state cleared",
+            )
         logger.info("RiskEngine daily state reset (state=READY)")
 
     def update_params(self) -> None:
@@ -148,6 +163,70 @@ class RiskEngine:
         self._r5 = R5Margin(limit=_pct("max_margin_utilization", 80.0))
         self._r6 = R6SameDirection(limit=_pct("same_dir_exposure_pct", 50.0))
         logger.info("RiskEngine rules updated from RuntimeConfig")
+
+    def get_daily_stats(self) -> dict:
+        """Return daily risk stats for WebAPI GET /api/v1/risk/{exchange}."""
+        account = self._cache.get_account()
+        balance = Decimal(str(account.get("balance", "0")))
+        used_margin = Decimal(str(account.get("used_margin", "0")))
+        all_pnl = self._cache.get_all_daily_pnl()
+        account_daily_pnl = sum(all_pnl.values(), Decimal(0))
+
+        return {
+            "node_id": self._node_id,
+            "state": self._state.value,
+            "halted": self.is_halted,
+            "halted_since_ms": self._halted_since_ms,
+            "account_balance": str(balance),
+            "used_margin": str(used_margin),
+            "margin_usage_pct": str(used_margin / balance) if balance > 0 else "0",
+            "daily_pnl": str(account_daily_pnl),
+            "daily_pnl_pct": str(account_daily_pnl / balance) if balance > 0 else "0",
+            "symbol_pnl": {k: str(v) for k, v in all_pnl.items()},
+        }
+
+    def get_rule_usage_pct(self) -> dict:
+        """Return each rule's current usage as fraction of threshold.
+
+        E.g., R1 daily loss at 80% of limit → {"R1": 0.8, ...}
+        """
+        account = self._cache.get_account()
+        balance = Decimal(str(account.get("balance", "0")))
+        if balance <= 0:
+            return {}
+
+        used_margin = Decimal(str(account.get("used_margin", "0")))
+        all_pnl = self._cache.get_all_daily_pnl()
+        account_daily_pnl = sum(all_pnl.values(), Decimal(0))
+        daily_loss_pct = abs(account_daily_pnl) / balance if account_daily_pnl < 0 else Decimal(0)
+
+        result = {}
+        r1_limit = getattr(self._r1, '_limit', Decimal("0.05"))
+        result["R1"] = float(daily_loss_pct / r1_limit) if r1_limit > 0 else 0.0
+
+        r5_limit = getattr(self._r5, '_limit', Decimal("0.8"))
+        margin_pct = used_margin / balance
+        result["R5"] = float(margin_pct / r5_limit) if r5_limit > 0 else 0.0
+
+        r7_limit = getattr(self._r7, '_limit', Decimal("0"))
+        if r7_limit > 0:
+            result["R7"] = float(margin_pct / r7_limit)
+
+        return result
+
+    def _publish_alert(self, level: AlertLevel, message: str) -> None:
+        """Publish an alert event to the MessageBus."""
+        try:
+            alert = AlertEvent(
+                alert_id=str(uuid.uuid4()),
+                level=level,
+                exchange=self._node_id,
+                message=message,
+                ts_event=self._clock.timestamp_ms(),
+            )
+            self._bus.publish("events.alert", alert)
+        except Exception as e:
+            logger.warning("Failed to publish alert: %s", e)
 
     # ---- Position monitoring (second line of defense) ---------------------
 
@@ -212,10 +291,20 @@ class RiskEngine:
                     "HALTED recovery: daily loss %.2f%% < 70%% of threshold — resuming REDUCED mode",
                     float(daily_loss_pct * 100)
                 )
-                self._state = EngineState.READY  # Resume but quantity will still be reduced by rules
+                self._state = EngineState.READY
+                self._halted_since_ms = None
+                self._publish_alert(
+                    AlertLevel.INFO,
+                    f"RiskEngine recovered from HALTED: daily loss {daily_loss_pct:.2%} < 70% threshold",
+                )
         else:
             if daily_loss_pct >= r1_limit:
                 self._state = EngineState.HALTED
+                self._halted_since_ms = self._clock.timestamp_ms()
+                self._publish_alert(
+                    AlertLevel.CRITICAL,
+                    f"RiskEngine HALTED: daily loss {daily_loss_pct:.2%} >= {r1_limit:.2%}",
+                )
                 logger.error(
                     "R1 daily loss limit breached: %.2f%% >= %.2f%% — HALTING all new opens",
                     float(daily_loss_pct * 100), float(r1_limit * 100)
@@ -284,11 +373,16 @@ class RiskEngine:
         triggered_rules: list[str] = []
 
         # ---- Phase 1: Reject rules ----------------------------------------
-        for rule in (self._r1, self._r4, self._r7):
+        for rule in (self._r1, self._r4, self._r7, self._r9):
             result = rule.check(qty, ctx)
             if result.outcome == RuleOutcome.REJECT:
                 if rule.rule_id == "R1":
                     self._state = EngineState.HALTED
+                    self._halted_since_ms = self._clock.timestamp_ms()
+                    self._publish_alert(
+                        AlertLevel.CRITICAL,
+                        f"RiskEngine HALTED by R1: {result.reason}",
+                    )
                     logger.error(
                         "RiskEngine HALTED by %s: %s", rule.rule_id, result.reason
                     )
@@ -397,6 +491,7 @@ class RiskEngine:
             symbol_position_value=symbol_pos_value,
             same_direction_exposure=same_dir_exposure,
             signal_qty=event.quantity_hint,
+            strategy_id=event.strategy_id,
         )
 
     # ---- Event factories --------------------------------------------------
