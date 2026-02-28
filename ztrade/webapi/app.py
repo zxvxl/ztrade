@@ -30,6 +30,9 @@ from fastapi.staticfiles import StaticFiles
 from ztrade.webapi.auth import verify_api_key
 from ztrade.webapi.routes import nodes, positions, orders, risk, backtest, webhook, ws, ai, config, trades, decisions
 from ztrade.webapi.routes import alerts, strategy, market, audit
+from ztrade.webapi import deps
+from ztrade.infra.decision_store import DecisionStore
+from ztrade.infra.audit_logger import AuditLogger
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +42,26 @@ _STATIC_DIR = Path(__file__).parent / "static" / "admin"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Z-Trade WebAPI starting up")
+
+    # Initialize DecisionStore
+    try:
+        decision_store = DecisionStore(db_path="data/decisions.db", node_id="unknown")
+        deps.configure(decision_store=decision_store)
+        decisions.init_decision_store(decision_store)
+        alerts.init_decision_store(decision_store)
+        logger.info("DecisionStore initialized")
+    except Exception as e:
+        logger.warning("Failed to initialize DecisionStore: %s", e)
+
+    # Initialize AuditLogger
+    try:
+        audit_logger = AuditLogger(log_dir="data/audit_logs", node_id="unknown")
+        deps.configure(audit_logger=audit_logger)
+        audit.init_audit_logger(audit_logger)
+        logger.info("AuditLogger initialized")
+    except Exception as e:
+        logger.warning("Failed to initialize AuditLogger: %s", e)
+
     yield
     logger.info("Z-Trade WebAPI shutting down")
 

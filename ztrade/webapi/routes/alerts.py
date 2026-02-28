@@ -46,7 +46,7 @@ def list_alerts(
         limit=limit,
         offset=offset,
     )
-    return ok_list(items=alerts, size=limit)
+    return ok_list(items=alerts, total=len(alerts), limit=limit, offset=offset)
 
 
 @router.get("/{alert_id}")

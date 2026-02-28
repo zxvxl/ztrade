@@ -22,10 +22,10 @@ def init_audit_logger(logger: AuditLogger) -> None:
 
 
 @router.get("")
-def list_audit_entries(limit: int = Query(100, ge=1, le=1000)):
+def list_audit_entries(limit: int = Query(100, ge=1, le=1000), offset: int = Query(0, ge=0)):
     """Query recent audit log entries from the JSONL file."""
     if _audit_logger is None:
-        return ok_list(items=[], total=0, size=limit)
+        return ok_list(items=[], total=0, limit=limit, offset=offset)
 
     entries = _audit_logger.read_recent(limit=limit)
-    return ok_list(items=entries, total=len(entries), size=limit)
+    return ok_list(items=entries, total=len(entries), limit=limit, offset=offset)
