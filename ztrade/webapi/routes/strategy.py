@@ -34,7 +34,7 @@ def get_strategy(
     node = deps.get_node_or_404(exchange, mode)
     signal_engine = getattr(node, "_signal_engine", None)
     if signal_engine is None:
-        return err(message="SignalEngine not available")
+        return err(code=503, message="SignalEngine not available")
 
     detail = signal_engine.get_strategy_detail(strategy_id)
     if detail is None:
@@ -52,9 +52,10 @@ def pause_strategy(
     node = deps.get_node_or_404(exchange, mode)
     signal_engine = getattr(node, "_signal_engine", None)
     if signal_engine is None:
-        return err(message="SignalEngine not available")
+        return err(code=503, message="SignalEngine not available")
 
-    strategy = signal_engine._strategies.get(strategy_id)
+    strategies = getattr(signal_engine, "_strategies", None) or {}
+    strategy = strategies.get(strategy_id)
     if strategy is None:
         raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
 
@@ -72,9 +73,10 @@ def resume_strategy(
     node = deps.get_node_or_404(exchange, mode)
     signal_engine = getattr(node, "_signal_engine", None)
     if signal_engine is None:
-        return err(message="SignalEngine not available")
+        return err(code=503, message="SignalEngine not available")
 
-    strategy = signal_engine._strategies.get(strategy_id)
+    strategies = getattr(signal_engine, "_strategies", None) or {}
+    strategy = strategies.get(strategy_id)
     if strategy is None:
         raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found")
 

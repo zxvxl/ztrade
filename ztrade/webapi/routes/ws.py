@@ -102,7 +102,10 @@ def _build_snapshot() -> dict:
                 total_equity += bal
 
         for key, pos in pos_map.items():
-            strategy_id, instrument_id = key.split(":", 1)
+            if ":" in key:
+                strategy_id, instrument_id = key.split(":", 1)
+            else:
+                strategy_id, instrument_id = "unknown", key
             current_price = None
             unrealized = 0.0
 

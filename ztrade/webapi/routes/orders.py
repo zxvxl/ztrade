@@ -26,7 +26,7 @@ def _orders_from_node(node) -> list[dict]:
             "quantity": str(order.quantity),
             "price": str(getattr(order, "price", None)) if getattr(order, "price", None) else None,
             "status": order.status.value if hasattr(order.status, "value") else str(order.status),
-            "ts_event": order.ts_event,
+            "ts_event": getattr(order, "ts_event", None),
         })
     return out
 
@@ -42,5 +42,5 @@ def list_orders(exchange: str | None = None, mode: str = Query("live"), limit: i
                 continue
         result.extend(_orders_from_node(node))
     # Sort by ts_event desc, limit
-    result.sort(key=lambda o: o["ts_event"], reverse=True)
+    result.sort(key=lambda o: o["ts_event"] or 0, reverse=True)
     return ok(data=result[:limit])

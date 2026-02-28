@@ -66,12 +66,12 @@ class TestNodes:
     def test_list_nodes_empty(self, client):
         res = client.get("/api/v1/nodes")
         assert res.status_code == 200
-        assert res.json() == []
+        assert res.json()["data"] == []
 
     def test_list_nodes_with_one(self, client, running_node):
         res = client.get("/api/v1/nodes")
         assert res.status_code == 200
-        data = res.json()
+        data = res.json()["data"]
         assert len(data) == 1
         assert data[0]["exchange"] == "test"
         assert data[0]["state"] == "RUNNING"
@@ -80,7 +80,7 @@ class TestNodes:
     def test_get_node_found(self, client, running_node):
         res = client.get("/api/v1/nodes/test")
         assert res.status_code == 200
-        assert res.json()["exchange"] == "test"
+        assert res.json()["data"]["exchange"] == "test"
 
     def test_get_node_not_found(self, client):
         res = client.get("/api/v1/nodes/binance")
@@ -89,7 +89,7 @@ class TestNodes:
     def test_send_command_pause(self, client, running_node):
         res = client.post("/api/v1/nodes/test/command", json={"type": "PAUSE"})
         assert res.status_code == 200
-        data = res.json()
+        data = res.json()["data"]
         assert data["accepted"] is True
         # command_handler.inject should have been called
         running_node._command_handler.inject.assert_called_once()
@@ -116,7 +116,7 @@ class TestNodes:
 
         res = client.post("/api/v1/nodes/binance/command", json={"type": "PING"})
         assert res.status_code == 200
-        assert res.json()["accepted"] is True
+        assert res.json()["data"]["accepted"] is True
         mock_redis.rpush.assert_called_once()
 
 
@@ -127,13 +127,13 @@ class TestPositions:
     def test_list_positions_empty(self, client):
         res = client.get("/api/v1/positions")
         assert res.status_code == 200
-        assert res.json() == []
+        assert res.json()["data"] == []
 
     def test_list_positions_no_portfolio(self, client, running_node):
         # node._portfolio is None → empty list
         res = client.get("/api/v1/positions")
         assert res.status_code == 200
-        assert res.json() == []
+        assert res.json()["data"] == []
 
     def test_list_positions_with_data(self, client):
         from unittest.mock import MagicMock
@@ -159,7 +159,7 @@ class TestPositions:
 
         res = client.get("/api/v1/positions")
         assert res.status_code == 200
-        data = res.json()
+        data = res.json()["data"]
         assert len(data) == 1
         assert data[0]["instrument_id"] == "BTCUSDT"
         assert data[0]["strategy_id"] == "strat1"
@@ -168,12 +168,11 @@ class TestPositions:
     def test_list_positions_for_exchange(self, client, running_node):
         res = client.get("/api/v1/positions/test")
         assert res.status_code == 200
-        assert isinstance(res.json(), list)
+        assert isinstance(res.json()["data"], list)
 
     def test_list_positions_unknown_exchange(self, client):
         res = client.get("/api/v1/positions/unknown")
-        assert res.status_code == 200
-        assert res.json() == []
+        assert res.status_code == 404
 
 
 # ── Orders ────────────────────────────────────────────────────────────────
@@ -183,13 +182,13 @@ class TestOrders:
     def test_list_orders_empty(self, client):
         res = client.get("/api/v1/orders")
         assert res.status_code == 200
-        assert res.json() == []
+        assert res.json()["data"] == []
 
     def test_list_orders_no_cache(self, client, running_node):
         # node._cache is None
         res = client.get("/api/v1/orders")
         assert res.status_code == 200
-        assert res.json() == []
+        assert res.json()["data"] == []
 
     def test_list_orders_with_exchange_filter(self, client, running_node):
         res = client.get("/api/v1/orders?exchange=test")
@@ -220,7 +219,7 @@ class TestRisk:
 
         res = client.get("/api/v1/risk/test")
         assert res.status_code == 200
-        data = res.json()
+        data = res.json()["data"]
         assert data["engine_state"] == "READY"
         assert "rules" in data
         assert len(data["rules"]) == 8
@@ -238,7 +237,7 @@ class TestRisk:
 
         res = client.get("/api/v1/risk/test")
         assert res.status_code == 200
-        for rule in res.json()["rules"]:
+        for rule in res.json()["data"]["rules"]:
             assert "rule_id" in rule
             assert "name" in rule
             assert "status" in rule

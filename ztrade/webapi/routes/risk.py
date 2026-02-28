@@ -51,7 +51,9 @@ def get_risk_status(exchange: str, mode: str = Query("live")):
     daily_stats: dict = {}
     if risk_engine and hasattr(risk_engine, "get_daily_stats"):
         try:
-            daily_stats = risk_engine.get_daily_stats()
+            result = risk_engine.get_daily_stats()
+            if isinstance(result, dict):
+                daily_stats = result
         except Exception:
             pass
 
@@ -90,7 +92,9 @@ def get_risk_status(exchange: str, mode: str = Query("live")):
     usage_pct: dict = {}
     if risk_engine and hasattr(risk_engine, "get_rule_usage_pct"):
         try:
-            usage_pct = risk_engine.get_rule_usage_pct()
+            result = risk_engine.get_rule_usage_pct()
+            if isinstance(result, dict):
+                usage_pct = result
         except Exception:
             pass
 
@@ -98,7 +102,7 @@ def get_risk_status(exchange: str, mode: str = Query("live")):
     rules = []
     for rule_id, name in _RULE_NAMES.items():
         pct = usage_pct.get(rule_id)
-        if pct is not None:
+        if pct is not None and isinstance(pct, (int, float)):
             pct_display = round(pct * 100, 1)
             status = "FAIL" if pct >= 1.0 else ("WARN" if pct >= 0.7 else "PASS")
         elif rule_id == "R8":

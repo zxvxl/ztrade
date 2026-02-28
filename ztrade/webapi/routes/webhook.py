@@ -46,7 +46,11 @@ async def tradingview_webhook(signal: WebhookSignal, request: Request):
         signal.action, signal.instrument_id, signal.exchange, signal.strategy,
     )
 
-    node = deps._node_registry.get(signal.exchange)
+    try:
+        node = deps.get_node_or_404(signal.exchange, "live")
+    except Exception:
+        node = None
+
     if node is None:
         # Try to queue via Redis
         import json
@@ -91,7 +95,13 @@ async def tradingview_webhook(signal: WebhookSignal, request: Request):
                 ts_event=clock.timestamp_ms(),
                 ts_init=clock.timestamp_ms(),
             )
-            bus.publish(f"events.signal.{signal.strategy}", ev)
+            try:
+                bus.publish(f"events.signal.{signal.strategy}", ev)
+            except Exception as e:
+                logger.error("Failed to publish signal to bus: %s", e)
+                return WebhookResponse(
+                    received=True, routed_to=signal.exchange, message=f"Signal publish failed: {e}",
+                )
             return WebhookResponse(
                 received=True, routed_to=signal.exchange, message="Signal published to bus",
             )

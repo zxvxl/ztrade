@@ -55,8 +55,9 @@ def get_node(exchange: str, mode: str = Query("live")):
 
     start_time = getattr(node, "_start_time", None)
     uptime = (time.time() - start_time) if start_time else None
+    cfg = getattr(node, "_config", None)
     symbols = getattr(node, "_symbols", None) or (
-        getattr(node, "_config", {}).get("symbols", []) if hasattr(node, "_config") else []
+        getattr(cfg, "symbols", []) if cfg is not None else []
     )
 
     # Risk state
@@ -123,13 +124,19 @@ def send_command(exchange: str, req: CommandRequest, mode: str = Query("live")):
             })
 
     # Fallback: Redis queue
-    if deps.send_redis_command(node_id, payload):
+    redis_available = deps.get_redis() is not None
+    if redis_available and deps.send_redis_command(node_id, payload):
         return ok(data={
             "accepted": True,
             "message": f"Command {cmd_type} queued via Redis",
         })
 
+    if not redis_available:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Node '{node_id}' not in-process and Redis is not configured",
+        )
     raise HTTPException(
         status_code=503,
-        detail=f"Node '{node_id}' is not reachable (not in-process and no Redis configured)",
+        detail=f"Node '{node_id}' not in-process and Redis command failed",
     )

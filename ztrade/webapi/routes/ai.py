@@ -29,11 +29,9 @@ class AIStatus(BaseModel):
 
 
 @router.get("/{exchange}/status", response_model=AIStatus)
-def get_ai_status(exchange: str):
+def get_ai_status(exchange: str, mode: str = "live"):
     """Get AI autonomy engine status for a node."""
-    node = deps._node_registry.get(exchange)
-    if node is None:
-        raise HTTPException(status_code=404, detail=f"Node '{exchange}' not in-process")
+    node = deps.get_node_or_404(exchange, mode)
 
     engine = getattr(node, "_ai_autonomy", None)
     if engine is None:
@@ -67,11 +65,9 @@ class ApprovalRequest(BaseModel):
 
 
 @router.post("/{exchange}/action/{action_id}", response_model=dict)
-def resolve_action(exchange: str, action_id: str, req: ApprovalRequest):
+def resolve_action(exchange: str, action_id: str, req: ApprovalRequest, mode: str = "live"):
     """Manually approve or reject a pending AI action."""
-    node = deps._node_registry.get(exchange)
-    if node is None:
-        raise HTTPException(status_code=404, detail=f"Node '{exchange}' not in-process")
+    node = deps.get_node_or_404(exchange, mode)
 
     engine = getattr(node, "_ai_autonomy", None)
     if engine is None:
@@ -89,11 +85,9 @@ def resolve_action(exchange: str, action_id: str, req: ApprovalRequest):
 
 
 @router.get("/{exchange}/audit", response_model=list[dict])
-def get_audit_log(exchange: str, n: int = 50):
+def get_audit_log(exchange: str, n: int = 50, mode: str = "live"):
     """Return the last n AI audit log entries."""
-    node = deps._node_registry.get(exchange)
-    if node is None:
-        raise HTTPException(status_code=404, detail=f"Node '{exchange}' not in-process")
+    node = deps.get_node_or_404(exchange, mode)
 
     engine = getattr(node, "_ai_autonomy", None)
     if engine is None:

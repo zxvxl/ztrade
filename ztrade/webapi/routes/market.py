@@ -42,8 +42,9 @@ def get_candles(
 def list_symbols(exchange: str, mode: str = Query("live")):
     """List subscribed instrument symbols for a node."""
     node = deps.get_node_or_404(exchange, mode)
+    cfg = getattr(node, "_config", None)
     symbols = getattr(node, "_symbols", None) or (
-        getattr(node, "_config", {}).get("symbols", []) if hasattr(node, "_config") else []
+        getattr(cfg, "symbols", []) if cfg is not None else []
     )
     return ok(data=list(symbols))
 
@@ -53,7 +54,12 @@ def market_status(exchange: str, mode: str = Query("live")):
     """Get market/private WS and Redis connection status."""
     node = deps.get_node_or_404(exchange, mode)
     conn_mgr = getattr(node, "_connection_manager", None)
-    snap = conn_mgr.snapshot() if conn_mgr else {}
+    try:
+        snap = conn_mgr.snapshot() if conn_mgr else {}
+    except Exception:
+        snap = {}
+    if snap is None:
+        snap = {}
     return ok(data={
         "market_ws": snap.get("market_ws", "unknown"),
         "private_ws": snap.get("private_ws", "unknown"),

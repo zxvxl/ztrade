@@ -121,8 +121,9 @@ def list_nodes() -> list[NodeStatus]:
         )
         start_time = getattr(node, "_start_time", None)
         uptime = (time.time() - start_time) if start_time else None
+        cfg = getattr(node, "_config", None)
         symbols = getattr(node, "_symbols", None) or (
-            getattr(node, "_config", {}).get("symbols", []) if hasattr(node, "_config") else []
+            getattr(cfg, "symbols", []) if cfg is not None else []
         )
         # Extract exchange from node_id
         exchange = node_id.rsplit("_", 1)[0] if "_" in node_id else node_id
@@ -186,5 +187,7 @@ def send_redis_command(node_id: str, command: dict) -> bool:
     try:
         redis.rpush(CacheKey.cmd(node_id), json.dumps(command))
         return True
-    except Exception:
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).error("Redis command failed for %s: %s", node_id, exc)
         return False

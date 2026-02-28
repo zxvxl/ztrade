@@ -184,7 +184,7 @@ class TestConfigAPI:
     def test_get_config_returns_params(self, client, node_with_config):
         res = client.get("/api/v1/config/test")
         assert res.status_code == 200
-        data = res.json()
+        data = res.json()["data"]
         assert data["exchange"] == "test"
         assert "max_daily_loss_pct" in data["params"]
         assert data["params"]["max_daily_loss_pct"] == 5.0
@@ -200,7 +200,7 @@ class TestConfigAPI:
             json={"params": {"max_daily_loss_pct": 3.0, "max_margin_utilization": 70.0}},
         )
         assert res.status_code == 200
-        data = res.json()
+        data = res.json()["data"]
         assert data["params"]["max_daily_loss_pct"] == 3.0
         assert data["params"]["max_margin_utilization"] == 70.0
         # Risk engine update_params should have been called

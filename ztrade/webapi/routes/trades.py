@@ -90,15 +90,13 @@ def _build_trade_record(key: str, pos: Any, audit_entries: list[dict]) -> TradeR
 
 
 @router.get("/{exchange}", response_model=list[TradeRecord])
-def list_trades(exchange: str, limit: int = 20):
+def list_trades(exchange: str, limit: int = 20, mode: str = "live"):
     """Return recent trade records for a node.
 
     Aggregates position data with AI audit log to build the complete
     decision chain: signal → risk check → execution → result.
     """
-    node = deps._node_registry.get(exchange)
-    if node is None:
-        raise HTTPException(status_code=404, detail=f"Node '{exchange}' not in-process")
+    node = deps.get_node_or_404(exchange, mode)
 
     portfolio = getattr(node, "_portfolio", None)
     if portfolio is None:

@@ -27,5 +27,8 @@ def list_audit_entries(limit: int = Query(100, ge=1, le=1000), offset: int = Que
     if _audit_logger is None:
         return ok_list(items=[], total=0, limit=limit, offset=offset)
 
-    entries = _audit_logger.read_recent(limit=limit)
+    try:
+        entries = _audit_logger.read_recent(limit=limit)
+    except Exception:
+        entries = []
     return ok_list(items=entries, total=len(entries), limit=limit, offset=offset)

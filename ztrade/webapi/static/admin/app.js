@@ -321,6 +321,94 @@ function makeDrawdownChart(el, curve) {
   window.addEventListener('resize', () => chart.resize());
 }
 
+function makeCandleChart(el, candles) {
+  if (!el || !window.echarts || !candles || candles.length === 0) return null;
+  const chart = echarts.init(el, 'dark');
+  const dates = candles.map(c => {
+    const d = new Date(c.ts_open);
+    return d.toLocaleDateString() + ' ' + d.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' });
+  });
+  const ohlc = candles.map(c => [+c.open, +c.close, +c.low, +c.high]);
+  const volumes = candles.map(c => +c.volume);
+  const volColors = candles.map(c => +c.close >= +c.open ? 'rgba(16,185,129,.6)' : 'rgba(239,68,68,.6)');
+
+  chart.setOption({
+    backgroundColor: 'transparent',
+    animation: false,
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'cross', crossStyle: { color: '#435570' } },
+      backgroundColor: 'rgba(10,18,32,.9)',
+      borderColor: '#1c2e48',
+      textStyle: { color: '#c5d0dc', fontSize: 11 },
+      formatter: function(params) {
+        const i = params[0].dataIndex;
+        const c = candles[i];
+        if (!c) return '';
+        const chg = ((+c.close - +c.open) / +c.open * 100).toFixed(2);
+        const color = +c.close >= +c.open ? '#10b981' : '#ef4444';
+        return '<div style="font-size:11px;line-height:1.8">'
+          + '<div style="color:#7a91b4;margin-bottom:4px">' + dates[i] + '</div>'
+          + '<div>O: <b>' + fmtPrice(c.open) + '</b></div>'
+          + '<div>H: <b style="color:#10b981">' + fmtPrice(c.high) + '</b></div>'
+          + '<div>L: <b style="color:#ef4444">' + fmtPrice(c.low) + '</b></div>'
+          + '<div>C: <b style="color:' + color + '">' + fmtPrice(c.close) + '</b> (' + (chg >= 0 ? '+' : '') + chg + '%)</div>'
+          + '<div>V: <b>' + (+c.volume).toLocaleString() + '</b></div>'
+          + '</div>';
+      },
+    },
+    axisPointer: { link: [{ xAxisIndex: 'all' }] },
+    grid: [
+      { left: 60, right: 20, top: 20, bottom: '30%' },
+      { left: 60, right: 20, top: '75%', bottom: 30 },
+    ],
+    xAxis: [
+      {
+        type: 'category', data: dates, gridIndex: 0,
+        axisLine: { lineStyle: { color: '#1c2e48' } },
+        axisLabel: { show: false },
+        axisTick: { show: false },
+      },
+      {
+        type: 'category', data: dates, gridIndex: 1,
+        axisLine: { lineStyle: { color: '#1c2e48' } },
+        axisLabel: { color: '#435570', fontSize: 9 },
+      },
+    ],
+    yAxis: [
+      {
+        scale: true, gridIndex: 0,
+        splitLine: { lineStyle: { color: '#1c2e48', type: 'dashed' } },
+        axisLabel: { color: '#435570', fontSize: 10, formatter: v => fmtPrice(v) },
+      },
+      {
+        scale: true, gridIndex: 1,
+        splitLine: { lineStyle: { color: '#1c2e48', type: 'dashed' } },
+        axisLabel: { color: '#435570', fontSize: 10, formatter: v => v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(0) + 'K' : v },
+      },
+    ],
+    dataZoom: [
+      { type: 'inside', xAxisIndex: [0, 1], start: Math.max(0, 100 - 2000 / candles.length * 100), end: 100 },
+      { type: 'slider', xAxisIndex: [0, 1], bottom: 4, height: 18, borderColor: '#1c2e48', fillerColor: 'rgba(59,130,246,.15)', handleStyle: { color: '#3b82f6' }, textStyle: { color: '#435570', fontSize: 9 } },
+    ],
+    series: [
+      {
+        name: 'K-Line', type: 'candlestick', data: ohlc, xAxisIndex: 0, yAxisIndex: 0,
+        itemStyle: {
+          color: '#10b981', color0: '#ef4444',
+          borderColor: '#10b981', borderColor0: '#ef4444',
+        },
+      },
+      {
+        name: 'Volume', type: 'bar', data: volumes.map((v, i) => ({ value: v, itemStyle: { color: volColors[i] } })),
+        xAxisIndex: 1, yAxisIndex: 1,
+      },
+    ],
+  });
+  window.addEventListener('resize', () => chart.resize());
+  return chart;
+}
+
 function makeTimelineChart(el, data) {
   if (!el || !window.echarts || !data || !data.buckets || data.buckets.length === 0) return;
   const chart = echarts.init(el, 'dark');
@@ -413,7 +501,7 @@ const DashboardPage = defineComponent({
       <!-- Node Cards -->
       <div class="card" style="margin-bottom:16px">
         <div class="card-title">TRADING NODES</div>
-        <div v-if="store.nodes.length === 0" class="empty">No nodes registered</div>
+        <div v-if="store.nodes.length === 0" class="empty"><span class="spinner" style="margin-right:6px"></span> Waiting for node data...</div>
         <div v-for="node in store.nodes" :key="node.node_id" class="node-card">
           <div class="node-card-header">
             <span class="dot" :class="stateClass(node.state)"></span>
@@ -514,7 +602,7 @@ const PositionsPage = defineComponent({
       <div class="card">
         <div class="card-title">ALL POSITIONS</div>
         <div v-if="store.positions.length === 0" class="empty">No open positions</div>
-        <div class="table-wrap" v-else>
+        <div class="table-wrap" v-else style="overflow-x:auto">
           <table>
             <thead>
               <tr>
@@ -603,7 +691,7 @@ const RiskPage = defineComponent({
 
     onMounted(() => loadRisk());
 
-    return { store, loading, loadRisk, emergencyStop, resumeTrading, fmtPct, riskBarClass };
+    return { store, loading, loadRisk, emergencyStop, resumeTrading, fmtPct, pnlClass, riskBarClass };
   },
   template: `
     <div>
@@ -682,8 +770,10 @@ const DecisionsPage = defineComponent({
     async function loadTimeline() {
       try {
         const data = await get('/decisions/stats/timeline?granularity=1h');
-        store.decisionTimeline = data;
-        nextTick(() => makeTimelineChart(timelineRef.value, data));
+        if (data && typeof data === 'object' && Array.isArray(data.buckets)) {
+          store.decisionTimeline = data;
+          nextTick(() => makeTimelineChart(timelineRef.value, data));
+        }
       } catch { /* silent */ }
     }
 
@@ -983,6 +1073,9 @@ const MarketPage = defineComponent({
     const loading = ref(false);
     const selectedSymbol = ref('');
     const interval = ref('1m');
+    const viewMode = ref('chart');
+    const candleChartRef = ref(null);
+    let chartInstance = null;
 
     async function loadSymbols() {
       try {
@@ -998,8 +1091,18 @@ const MarketPage = defineComponent({
       loading.value = true;
       try {
         store.marketCandles = await get('/market/' + store.currentExchange + '/candles?symbol=' + selectedSymbol.value + '&interval=' + interval.value + '&mode=' + store.currentMode);
+        if (viewMode.value === 'chart') {
+          nextTick(() => renderChart());
+        }
       } catch { store.marketCandles = []; }
       finally { loading.value = false; }
+    }
+
+    function renderChart() {
+      if (chartInstance) { chartInstance.dispose(); chartInstance = null; }
+      if (candleChartRef.value && store.marketCandles.length > 0) {
+        chartInstance = makeCandleChart(candleChartRef.value, store.marketCandles);
+      }
     }
 
     onMounted(async () => {
@@ -1007,10 +1110,17 @@ const MarketPage = defineComponent({
       if (selectedSymbol.value) await loadCandles();
     });
 
+    onUnmounted(() => {
+      if (chartInstance) { chartInstance.dispose(); chartInstance = null; }
+    });
+
     watch(selectedSymbol, () => { if (selectedSymbol.value) loadCandles(); });
     watch(interval, () => { if (selectedSymbol.value) loadCandles(); });
+    watch(viewMode, (v) => {
+      if (v === 'chart') nextTick(() => renderChart());
+    });
 
-    return { store, loading, selectedSymbol, interval, loadCandles, fmtPrice, fmtTS };
+    return { store, loading, selectedSymbol, interval, viewMode, candleChartRef, loadCandles, fmtPrice, fmtTS };
   },
   template: `
     <div>
@@ -1020,7 +1130,7 @@ const MarketPage = defineComponent({
       </div>
 
       <div class="card" style="margin-bottom:16px">
-        <div class="form-row cols-3">
+        <div class="form-row cols-4">
           <div class="form-group">
             <label class="form-label">Symbol</label>
             <select v-model="selectedSymbol">
@@ -1038,6 +1148,13 @@ const MarketPage = defineComponent({
               <option value="1d">1d</option>
             </select>
           </div>
+          <div class="form-group">
+            <label class="form-label">View</label>
+            <select v-model="viewMode">
+              <option value="chart">Chart</option>
+              <option value="table">Table</option>
+            </select>
+          </div>
           <div class="form-group" style="justify-content:flex-end">
             <button class="btn btn-primary btn-sm" @click="loadCandles" style="margin-top:auto">
               <span v-if="loading" class="spinner"></span> Refresh
@@ -1047,23 +1164,27 @@ const MarketPage = defineComponent({
       </div>
 
       <div class="card">
-        <div class="card-title">CANDLE DATA — {{ selectedSymbol }} ({{ interval }})</div>
-        <div v-if="store.marketCandles.length === 0" class="empty">No candle data</div>
-        <div class="table-wrap" v-else style="max-height:500px;overflow-y:auto">
-          <table>
-            <thead><tr><th>Time</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Volume</th></tr></thead>
-            <tbody>
-              <tr v-for="(c, i) in store.marketCandles.slice().reverse().slice(0, 100)" :key="i">
-                <td>{{ fmtTS(c.ts_open) }}</td>
-                <td>{{ fmtPrice(c.open) }}</td>
-                <td class="text-green">{{ fmtPrice(c.high) }}</td>
-                <td class="text-red">{{ fmtPrice(c.low) }}</td>
-                <td>{{ fmtPrice(c.close) }}</td>
-                <td style="color:var(--text-secondary)">{{ fmtPrice(c.volume, 0) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <div class="card-title">{{ selectedSymbol }} ({{ interval }})</div>
+        <div v-if="loading && store.marketCandles.length === 0" class="empty"><span class="spinner"></span> Loading...</div>
+        <div v-else-if="store.marketCandles.length === 0" class="empty">No candle data</div>
+        <template v-else>
+          <div v-show="viewMode === 'chart'" ref="candleChartRef" style="width:100%;height:480px"></div>
+          <div v-if="viewMode === 'table'" class="table-wrap" style="max-height:500px;overflow-y:auto">
+            <table>
+              <thead><tr><th>Time</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Volume</th></tr></thead>
+              <tbody>
+                <tr v-for="(c, i) in store.marketCandles.slice().reverse().slice(0, 200)" :key="i">
+                  <td>{{ fmtTS(c.ts_open) }}</td>
+                  <td>{{ fmtPrice(c.open) }}</td>
+                  <td class="text-green">{{ fmtPrice(c.high) }}</td>
+                  <td class="text-red">{{ fmtPrice(c.low) }}</td>
+                  <td>{{ fmtPrice(c.close) }}</td>
+                  <td style="color:var(--text-secondary)">{{ fmtPrice(c.volume, 0) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
       </div>
     </div>
   `,
@@ -1610,6 +1731,7 @@ const app = createApp({
       activeAlertCount,
       pageTitle,
       fmtUSD, fmtPct, fmtTS,
+      stateClass,
       NAV_ITEMS,
     };
   },
@@ -1706,7 +1828,10 @@ const app = createApp({
           <AuditPage v-else-if="store.page === 'audit'" />
           <BacktestPage v-else-if="store.page === 'backtest'" />
           <SettingsPage v-else-if="store.page === 'settings'" />
-          <div v-else class="empty">Page not found: {{ store.page }}</div>
+          <div v-else class="card" style="margin-top:32px;text-align:center;padding:48px">
+            <div style="font-size:14px;color:var(--text-secondary);margin-bottom:8px">Page "{{ store.page }}" is not available</div>
+            <button class="btn btn-ghost btn-sm" @click="nav('dashboard')">Back to Dashboard</button>
+          </div>
         </div>
       </div>
 
