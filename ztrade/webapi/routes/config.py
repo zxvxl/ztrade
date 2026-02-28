@@ -1,21 +1,17 @@
-"""Runtime configuration routes — hot-reload risk parameters without restart."""
+"""Runtime configuration routes -- hot-reload risk parameters without restart."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, field_validator
 from typing import Any
 
+from ztrade.core.node_id import make_node_id
 from ztrade.webapi import deps
+from ztrade.webapi.response import ok
 from ztrade.infra.runtime_config import PARAM_LIMITS
 
 router = APIRouter(prefix="/config", tags=["config"])
-
-
-class ConfigOut(BaseModel):
-    exchange: str
-    params: dict[str, Any]
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -37,24 +33,20 @@ class ConfigUpdateRequest(BaseModel):
         return v
 
 
-@router.get("/{exchange}", response_model=ConfigOut)
-def get_config(exchange: str):
+@router.get("/{exchange}")
+def get_config(exchange: str, mode: str = Query("live")):
     """Get current runtime risk parameters for a node."""
-    node = deps._node_registry.get(exchange)
-    if node is None:
-        raise HTTPException(status_code=404, detail=f"Node '{exchange}' not in-process")
+    node = deps.get_node_or_404(exchange, mode)
     rt = getattr(node, "_runtime_config", None)
     if rt is None:
         raise HTTPException(status_code=503, detail="RuntimeConfig not available on this node")
-    return ConfigOut(exchange=exchange, params=rt.get_all())
+    return ok(data={"exchange": exchange, "mode": mode, "params": rt.get_all()})
 
 
-@router.put("/{exchange}", response_model=ConfigOut)
-def update_config(exchange: str, req: ConfigUpdateRequest):
+@router.put("/{exchange}")
+def update_config(exchange: str, req: ConfigUpdateRequest, mode: str = Query("live")):
     """Batch-update runtime risk parameters. Changes take effect immediately."""
-    node = deps._node_registry.get(exchange)
-    if node is None:
-        raise HTTPException(status_code=404, detail=f"Node '{exchange}' not in-process")
+    node = deps.get_node_or_404(exchange, mode)
     rt = getattr(node, "_runtime_config", None)
     if rt is None:
         raise HTTPException(status_code=503, detail="RuntimeConfig not available on this node")
@@ -66,11 +58,11 @@ def update_config(exchange: str, req: ConfigUpdateRequest):
     if risk_engine is not None:
         risk_engine.update_params()
 
-    return ConfigOut(exchange=exchange, params=rt.get_all())
+    return ok(data={"exchange": exchange, "mode": mode, "params": rt.get_all()})
 
 
-@router.put("/{exchange}/{key}", response_model=ConfigOut)
-def update_config_key(exchange: str, key: str, value: float):
+@router.put("/{exchange}/{key}")
+def update_config_key(exchange: str, key: str, value: float, mode: str = Query("live")):
     """Update a single runtime parameter by key."""
     if key not in PARAM_LIMITS:
         raise HTTPException(status_code=400, detail=f"Unknown parameter '{key}'. Valid: {list(PARAM_LIMITS)}")
@@ -81,29 +73,24 @@ def update_config_key(exchange: str, key: str, value: float):
             detail=f"Value {value} out of range [{lo}, {hi}] for '{key}'",
         )
 
-    node = deps._node_registry.get(exchange)
-    if node is None:
-        raise HTTPException(status_code=404, detail=f"Node '{exchange}' not in-process")
+    node = deps.get_node_or_404(exchange, mode)
     rt = getattr(node, "_runtime_config", None)
     if rt is None:
         raise HTTPException(status_code=503, detail="RuntimeConfig not available on this node")
 
     rt.set(key, value)
 
-    # Apply to RiskEngine immediately
     risk_engine = getattr(node, "_risk_engine", None)
     if risk_engine is not None:
         risk_engine.update_params()
 
-    return ConfigOut(exchange=exchange, params=rt.get_all())
+    return ok(data={"exchange": exchange, "mode": mode, "params": rt.get_all()})
 
 
-@router.delete("/{exchange}/reset", response_model=ConfigOut)
-def reset_config(exchange: str):
+@router.delete("/{exchange}/reset")
+def reset_config(exchange: str, mode: str = Query("live")):
     """Reset all runtime parameters to defaults."""
-    node = deps._node_registry.get(exchange)
-    if node is None:
-        raise HTTPException(status_code=404, detail=f"Node '{exchange}' not in-process")
+    node = deps.get_node_or_404(exchange, mode)
     rt = getattr(node, "_runtime_config", None)
     if rt is None:
         raise HTTPException(status_code=503, detail="RuntimeConfig not available on this node")
@@ -114,4 +101,4 @@ def reset_config(exchange: str):
     if risk_engine is not None:
         risk_engine.update_params()
 
-    return ConfigOut(exchange=exchange, params=rt.get_all())
+    return ok(data={"exchange": exchange, "mode": mode, "params": rt.get_all()})

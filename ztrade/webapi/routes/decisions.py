@@ -7,7 +7,8 @@ Ref: docs/DECISION_TRACEABILITY_DESIGN.md §8
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import json
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
@@ -24,6 +25,7 @@ from ztrade.core.decision_trace import (
     SignalTrace,
 )
 from ztrade.infra.decision_store import DecisionStore
+from ztrade.webapi.response import ok, ok_list
 
 router = APIRouter(prefix="/decisions", tags=["decisions"])
 
@@ -230,7 +232,7 @@ def _signal_trace_to_out(trace: SignalTrace) -> SignalTraceOut:
         )
         for k, v in snapshot.candles.items()
     }
-    
+
     return SignalTraceOut(
         trace_id=trace.trace_id,
         timestamp_ms=trace.timestamp_ms,
@@ -353,8 +355,9 @@ def _bracket_to_out(status: BracketOrderStatus) -> BracketStatusOut:
 # API端点
 # =============================================================================
 
-@router.get("/traces", response_model=List[SignalSummaryOut])
+@router.get("/traces")
 def list_signal_traces(
+    node_id: Optional[str] = Query(None, description="节点ID过滤"),
     start_ms: Optional[int] = Query(None, description="开始时间戳(ms)"),
     end_ms: Optional[int] = Query(None, description="结束时间戳(ms)"),
     symbol: Optional[str] = Query(None, description="交易对"),
@@ -364,17 +367,17 @@ def list_signal_traces(
     offset: int = Query(0, ge=0, description="偏移量"),
 ):
     """获取信号溯源列表
-    
+
     返回信号的基本信息列表，可用于决策流水视图。
     """
     store = get_decision_store()
-    
+
     # 默认查询最近24小时
     if end_ms is None:
         end_ms = int(datetime.now().timestamp() * 1000)
     if start_ms is None:
         start_ms = end_ms - 24 * 60 * 60 * 1000
-    
+
     traces = store.list_signal_traces(
         start_ms=start_ms,
         end_ms=end_ms,
@@ -384,103 +387,112 @@ def list_signal_traces(
         limit=limit,
         offset=offset,
     )
-    
+
     # 构建摘要
     results = []
     for trace in traces:
-        # 查询对应的决策和意图状态
+        # node_id filtering: check if trace has node_id attribute
+        if node_id:
+            trace_node_id = getattr(trace, "node_id", None)
+            if trace_node_id and trace_node_id != node_id:
+                continue
+
         risk_trace = store.get_risk_check_trace(trace.trace_id)
         intent = store.get_order_intent_by_signal(trace.trace_id)
-        
-        results.append(SignalSummaryOut(
-            trace_id=trace.trace_id,
-            timestamp_ms=trace.timestamp_ms,
-            symbol=trace.symbol,
-            strategy_name=trace.strategy_name,
-            direction=trace.direction,
-            source=trace.source,
-            decision=risk_trace.final_decision if risk_trace else None,
-            intent_status=intent.status.value if intent else None,
-        ))
-    
-    return results
+
+        results.append({
+            "trace_id": trace.trace_id,
+            "timestamp_ms": trace.timestamp_ms,
+            "symbol": trace.symbol,
+            "strategy_name": trace.strategy_name,
+            "direction": trace.direction,
+            "source": trace.source,
+            "decision": risk_trace.final_decision if risk_trace else None,
+            "intent_status": intent.status.value if intent else None,
+        })
+
+    total = len(results)
+    return ok_list(items=results, total=total, limit=limit, offset=offset)
 
 
-@router.get("/traces/{signal_id}", response_model=SignalTraceOut)
+@router.get("/traces/{signal_id}")
 def get_signal_trace(signal_id: str):
     """获取信号溯源详情
-    
+
     返回信号的完整信息，包括市场快照和触发条件。
     """
     store = get_decision_store()
     trace = store.get_signal_trace(signal_id)
-    
+
     if not trace:
         raise HTTPException(status_code=404, detail=f"Signal trace not found: {signal_id}")
-    
-    return _signal_trace_to_out(trace)
+
+    return ok(data=_signal_trace_to_out(trace).model_dump())
 
 
-@router.get("/traces/{signal_id}/full", response_model=FullTraceOut)
+@router.get("/traces/{signal_id}/full")
 def get_full_trace(signal_id: str):
     """获取完整决策链路
-    
+
     返回从信号生成到订单完成的完整追踪信息。
     """
     store = get_decision_store()
     full_trace = store.get_full_trace(signal_id)
-    
+
     if not full_trace or not full_trace.signal_trace:
         raise HTTPException(status_code=404, detail=f"Trace not found: {signal_id}")
-    
-    return FullTraceOut(
+
+    data = FullTraceOut(
         signal_trace=_signal_trace_to_out(full_trace.signal_trace) if full_trace.signal_trace else None,
         risk_check_trace=_risk_check_to_out(full_trace.risk_check_trace) if full_trace.risk_check_trace else None,
         order_intent=_intent_to_out(full_trace.order_intent) if full_trace.order_intent else None,
         bracket_status=_bracket_to_out(full_trace.bracket_status) if full_trace.bracket_status else None,
         final_status=full_trace.final_status,
     )
+    return ok(data=data.model_dump())
 
 
-@router.get("/risk-checks/{trace_id}", response_model=RiskCheckTraceOut)
+@router.get("/risk-checks/{trace_id}")
 def get_risk_check_trace(trace_id: str):
     """获取风控检查详情
-    
+
     返回风控检查的逐条规则详情。
     """
     store = get_decision_store()
     trace = store.get_risk_check_trace(trace_id)
-    
+
     if not trace:
         raise HTTPException(status_code=404, detail=f"Risk check trace not found: {trace_id}")
-    
-    return _risk_check_to_out(trace)
+
+    return ok(data=_risk_check_to_out(trace).model_dump())
 
 
-@router.get("/risk/stats", response_model=RiskStatsOut)
+@router.get("/risk/stats")
 def get_risk_stats(
+    node_id: Optional[str] = Query(None, description="节点ID过滤"),
     start_ms: Optional[int] = Query(None, description="开始时间戳(ms)"),
     end_ms: Optional[int] = Query(None, description="结束时间戳(ms)"),
     exchange: Optional[str] = Query(None, description="交易所"),
 ):
     """获取风控统计
-    
+
     返回指定时间段内的风控决策统计和各规则触发次数。
     """
     store = get_decision_store()
-    
+
     # 默认查询最近24小时
     if end_ms is None:
         end_ms = int(datetime.now().timestamp() * 1000)
     if start_ms is None:
         start_ms = end_ms - 24 * 60 * 60 * 1000
-    
+
     stats = store.get_risk_stats(start_ms, end_ms, exchange)
-    return RiskStatsOut(**stats)
+    return ok(data=stats)
 
 
-@router.get("/intents", response_model=List[OrderIntentOut])
+@router.get("/intents")
 def list_order_intents(
+    node_id: Optional[str] = Query(None, description="节点ID过滤"),
     status: Optional[str] = Query(None, description="意图状态"),
     symbol: Optional[str] = Query(None, description="交易对"),
     exchange: Optional[str] = Query(None, description="交易所"),
@@ -489,13 +501,13 @@ def list_order_intents(
     offset: int = Query(0, ge=0),
 ):
     """获取订单意图列表
-    
+
     返回订单意图列表，可用于开平仓意图管理视窗。
     """
     store = get_decision_store()
-    
+
     intent_status = IntentStatus(status) if status else None
-    
+
     intents = store.list_order_intents(
         status=intent_status,
         symbol=symbol,
@@ -504,78 +516,78 @@ def list_order_intents(
         limit=limit,
         offset=offset,
     )
-    
-    return [_intent_to_out(i) for i in intents]
+
+    results = [_intent_to_out(i).model_dump() for i in intents]
+    return ok_list(items=results, total=len(results), limit=limit, offset=offset)
 
 
-@router.get("/intents/{intent_id}", response_model=OrderIntentOut)
+@router.get("/intents/{intent_id}")
 def get_order_intent(intent_id: str):
     """获取订单意图详情"""
     store = get_decision_store()
     intent = store.get_order_intent(intent_id)
-    
+
     if not intent:
         raise HTTPException(status_code=404, detail=f"Order intent not found: {intent_id}")
-    
-    return _intent_to_out(intent)
+
+    return ok(data=_intent_to_out(intent).model_dump())
 
 
-@router.get("/brackets/{parent_order_id}", response_model=BracketStatusOut)
+@router.get("/brackets/{parent_order_id}")
 def get_bracket_status(parent_order_id: str):
     """获取TP/SL状态
-    
+
     返回止盈止损订单的当前状态和距离信息。
     """
     store = get_decision_store()
     status = store.get_bracket_status(parent_order_id)
-    
+
     if not status:
         raise HTTPException(status_code=404, detail=f"Bracket status not found: {parent_order_id}")
-    
-    return _bracket_to_out(status)
+
+    return ok(data=_bracket_to_out(status).model_dump())
 
 
-@router.get("/interceptions", response_model=List[Dict[str, Any]])
+@router.get("/interceptions")
 def list_risk_interceptions(
+    node_id: Optional[str] = Query(None, description="节点ID过滤"),
     start_ms: Optional[int] = Query(None, description="开始时间戳(ms)"),
     end_ms: Optional[int] = Query(None, description="结束时间戳(ms)"),
     rule_id: Optional[str] = Query(None, description="规则ID"),
     limit: int = Query(50, ge=1, le=200),
 ):
     """获取风控拦截列表
-    
+
     返回被拒绝或削减的信号列表，用于风控拦截明细视图。
     """
-    import json
     store = get_decision_store()
-    
+
     # 默认查询最近24小时
     if end_ms is None:
         end_ms = int(datetime.now().timestamp() * 1000)
     if start_ms is None:
         start_ms = end_ms - 24 * 60 * 60 * 1000
-    
+
     # 查询DENIED和REDUCED的决策
-    cursor = store._conn.execute(
-        """SELECT r.trace_id, r.final_decision, r.reject_reason, r.triggered_rules,
+    query = """SELECT r.trace_id, r.final_decision, r.reject_reason, r.triggered_rules,
                   r.final_quantity, r.original_quantity, r.check_start_ms,
                   s.symbol, s.strategy_name, s.direction
            FROM risk_check_traces r
            JOIN signal_traces s ON r.trace_id = s.trace_id
            WHERE r.check_start_ms >= ? AND r.check_start_ms <= ?
              AND r.final_decision IN ('DENIED', 'REDUCED')
-           ORDER BY r.check_start_ms DESC LIMIT ?""",
-        (start_ms, end_ms, limit)
-    )
-    
+           ORDER BY r.check_start_ms DESC LIMIT ?"""
+    params: list = [start_ms, end_ms, limit]
+
+    cursor = store._conn.execute(query, params)
+
     results = []
     for row in cursor:
         triggered_rules = json.loads(row[3]) if row[3] else []
-        
-        # 如果指定了规则ID，过滤
+
         if rule_id and rule_id not in triggered_rules:
             continue
-        
+
         results.append({
             "trace_id": row[0],
             "decision": row[1],
@@ -588,5 +600,100 @@ def list_risk_interceptions(
             "strategy_name": row[8],
             "direction": row[9],
         })
-    
-    return results
+
+    return ok(data=results)
+
+
+@router.get("/stats/timeline")
+def decision_timeline(
+    node_id: Optional[str] = Query(None, description="节点ID过滤"),
+    granularity: str = Query("1h", description="1h|4h|1d"),
+    start_ms: Optional[int] = Query(None, description="开始时间戳(ms)"),
+    end_ms: Optional[int] = Query(None, description="结束时间戳(ms)"),
+):
+    """决策时间线统计。按时间粒度聚合 APPROVED/DENIED/REDUCED 数量。"""
+    store = get_decision_store()
+
+    if end_ms is None:
+        end_ms = int(datetime.now().timestamp() * 1000)
+    if start_ms is None:
+        start_ms = end_ms - 24 * 60 * 60 * 1000
+
+    # Convert granularity to ms
+    gran_map = {"1h": 3600000, "4h": 14400000, "1d": 86400000}
+    gran_ms = gran_map.get(granularity, 3600000)
+
+    query = """SELECT
+                 (r.check_start_ms / ?) * ? as bucket_ts,
+                 SUM(CASE WHEN r.final_decision = 'APPROVED' THEN 1 ELSE 0 END) as approved,
+                 SUM(CASE WHEN r.final_decision = 'DENIED' THEN 1 ELSE 0 END) as denied,
+                 SUM(CASE WHEN r.final_decision = 'REDUCED' THEN 1 ELSE 0 END) as reduced,
+                 COUNT(*) as total
+               FROM risk_check_traces r
+               WHERE r.check_start_ms >= ? AND r.check_start_ms <= ?
+               GROUP BY bucket_ts
+               ORDER BY bucket_ts"""
+
+    try:
+        cursor = store._conn.execute(query, (gran_ms, gran_ms, start_ms, end_ms))
+        buckets = []
+        for row in cursor:
+            buckets.append({
+                "timestamp_ms": int(row[0]),
+                "approved": row[1],
+                "denied": row[2],
+                "reduced": row[3],
+                "total": row[4],
+            })
+    except Exception:
+        buckets = []
+
+    return ok(data={"granularity": granularity, "buckets": buckets})
+
+
+@router.get("/stats/by-strategy")
+def decision_by_strategy(
+    node_id: Optional[str] = Query(None, description="节点ID过滤"),
+    start_ms: Optional[int] = Query(None, description="开始时间戳(ms)"),
+    end_ms: Optional[int] = Query(None, description="结束时间戳(ms)"),
+):
+    """按策略聚合决策统计。"""
+    store = get_decision_store()
+
+    if end_ms is None:
+        end_ms = int(datetime.now().timestamp() * 1000)
+    if start_ms is None:
+        start_ms = end_ms - 24 * 60 * 60 * 1000
+
+    query = """SELECT
+                 s.strategy_name,
+                 COUNT(*) as total_signals,
+                 SUM(CASE WHEN r.final_decision = 'APPROVED' THEN 1 ELSE 0 END) as approved,
+                 SUM(CASE WHEN r.final_decision = 'DENIED' THEN 1 ELSE 0 END) as denied,
+                 SUM(CASE WHEN r.final_decision = 'REDUCED' THEN 1 ELSE 0 END) as reduced
+               FROM signal_traces s
+               LEFT JOIN risk_check_traces r ON s.trace_id = r.trace_id
+               WHERE s.timestamp_ms >= ? AND s.timestamp_ms <= ?
+               GROUP BY s.strategy_name
+               ORDER BY total_signals DESC"""
+
+    try:
+        cursor = store._conn.execute(query, (start_ms, end_ms))
+        strategies = []
+        for row in cursor:
+            total = row[1]
+            approved = row[2] or 0
+            denied = row[3] or 0
+            reduced = row[4] or 0
+            strategies.append({
+                "strategy_name": row[0],
+                "total_signals": total,
+                "approved": approved,
+                "denied": denied,
+                "reduced": reduced,
+                "approval_rate": round(approved / total * 100, 1) if total > 0 else 0.0,
+            })
+    except Exception:
+        strategies = []
+
+    return ok(data={"strategies": strategies})
