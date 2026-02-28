@@ -1,0 +1,2 @@
+{"ts": 1772283819407, "ts_iso": "2026-02-28T13:03:39Z", "event_type": "COMMAND", "data": {"command_type": "PAUSE", "actor": "system", "reason": "", "node_id": "test_paper", "payload": {}, "request_id": "", "result": "success"}}
+{"ts": 1772283819482, "ts_iso": "2026-02-28T13:03:39Z", "event_type": "COMMAND", "data": {"command_type": "RESUME", "actor": "system", "reason": "", "node_id": "test_paper", "payload": {}, "request_id": "", "result": "success"}}

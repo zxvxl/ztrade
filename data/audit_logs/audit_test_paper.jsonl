@@ -1,0 +1,2 @@
+{"ts": 1772283819445, "ts_iso": "2026-02-28T13:03:39Z", "node_id": "test_paper", "action": "PAUSE", "actor": "system", "payload": {}, "result": "success", "reason": "", "request_id": ""}
+{"ts": 1772283819501, "ts_iso": "2026-02-28T13:03:39Z", "node_id": "test_paper", "action": "RESUME", "actor": "system", "payload": {}, "result": "success", "reason": "", "request_id": ""}

@@ -1,8 +1,10 @@
-/* Z-Trade Admin UI — Vue 3 Application */
+/* Z-Trade Admin UI — Vue 3 CDN SPA (Full M10 Implementation) */
 
-const { createApp, ref, computed, watch, onMounted, onUnmounted, nextTick } = Vue;
+const { createApp, ref, reactive, computed, watch, onMounted, onUnmounted, nextTick, defineComponent } = Vue;
 
-// ── API helper ─────────────────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════════
+// 1. API Client Layer
+// ═══════════════════════════════════════════════════════════════════════════════
 
 const API = '/api/v1';
 
@@ -18,32 +20,270 @@ async function api(method, path, body) {
   if (body) opts.body = JSON.stringify(body);
   const res = await fetch(API + path, opts);
   if (res.status === 401) {
-    // Key invalid — clear stored key and reload to show login screen
     localStorage.removeItem('ztrade_api_key');
-    window._ztrade_app && (window._ztrade_app.authenticated = false);
-    throw new Error('Unauthorized — please reconnect');
+    store.authenticated = false;
+    throw new Error('Unauthorized');
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || res.statusText);
+    throw new Error(err.detail || err.message || res.statusText);
   }
-  return res.json();
+  const json = await res.json();
+  // Handle unified {code, message, data} envelope
+  if (json.code !== undefined) {
+    if (json.code !== 0) throw new Error(json.message || 'API Error');
+    return json.data !== undefined ? json.data : json;
+  }
+  return json;
 }
 
 const get = (path) => api('GET', path);
 const post = (path, body) => api('POST', path, body);
+const put = (path, body) => api('PUT', path, body);
+const del = (path) => api('DELETE', path);
 
-// ── ECharts helpers ────────────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════════
+// 2. Format Helpers
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function fmtPct(v, decimals = 2) {
+  if (v == null || v === '') return '-';
+  const n = typeof v === 'string' ? parseFloat(v.replace('%', '')) : +v;
+  if (isNaN(n)) return '-';
+  return (n >= 0 ? '+' : '') + n.toFixed(decimals) + '%';
+}
+
+function fmtUSD(v) {
+  if (v == null) return '-';
+  return '$' + (+v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function fmtPrice(v, decimals = 2) {
+  if (v == null || v === '') return '-';
+  const n = typeof v === 'string' ? parseFloat(v) : v;
+  if (isNaN(n)) return '-';
+  return n.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+}
+
+function fmtTS(ms) {
+  if (!ms) return '-';
+  return new Date(ms).toLocaleString();
+}
+
+function fmtTime(ms) {
+  if (!ms) return '-';
+  return new Date(ms).toLocaleTimeString('en-US', { hour12: false });
+}
+
+function fmtAgo(seconds) {
+  if (seconds == null) return '-';
+  if (seconds < 60) return Math.floor(seconds) + 's ago';
+  if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago';
+  if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ago';
+  return Math.floor(seconds / 86400) + 'd ago';
+}
+
+function fmtDuration(seconds) {
+  if (seconds == null) return '-';
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  if (d > 0) return d + 'd ' + h + 'h ' + m + 'm';
+  if (h > 0) return h + 'h ' + m + 'm';
+  return m + 'm ' + s + 's';
+}
+
+function pnlClass(v) {
+  const n = typeof v === 'string' ? parseFloat(v) : +v;
+  return n > 0 ? 'text-green' : n < 0 ? 'text-red' : 'text-muted';
+}
+
+function stateClass(s) {
+  return (s || '').toLowerCase();
+}
+
+function sevClass(s) {
+  const m = { critical: 'fail', error: 'fail', warning: 'warn', info: 'pass' };
+  return m[(s || '').toLowerCase()] || 'pass';
+}
+
+function riskBarClass(pct) {
+  if (pct == null) return 'pass';
+  if (pct >= 100) return 'fail';
+  if (pct >= 70) return 'warn';
+  return 'pass';
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 3. WebSocket Manager
+// ═══════════════════════════════════════════════════════════════════════════════
+
+class WSManager {
+  constructor() {
+    this.ws = null;
+    this.retryDelay = 1000;
+    this.pingTimer = null;
+    this.onSnapshotCb = null;
+    this.onEventCb = null;
+  }
+
+  connect() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const url = proto + '://' + location.host + '/ws';
+    this.ws = new WebSocket(url);
+
+    this.ws.onopen = () => {
+      store.wsConnected = true;
+      this.retryDelay = 1000;
+      this._startPing();
+    };
+
+    this.ws.onclose = () => {
+      store.wsConnected = false;
+      this._stopPing();
+      setTimeout(() => this.connect(), this.retryDelay);
+      this.retryDelay = Math.min(this.retryDelay * 2, 30000);
+    };
+
+    this.ws.onerror = () => {
+      store.wsConnected = false;
+    };
+
+    this.ws.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'snapshot' && this.onSnapshotCb) {
+          this.onSnapshotCb(msg);
+        } else if (msg.type === 'event' && this.onEventCb) {
+          this.onEventCb(msg);
+        }
+      } catch { /* ignore */ }
+    };
+  }
+
+  disconnect() {
+    this._stopPing();
+    if (this.ws) { this.ws.close(); this.ws = null; }
+    store.wsConnected = false;
+  }
+
+  onSnapshot(cb) { this.onSnapshotCb = cb; }
+  onEvent(cb) { this.onEventCb = cb; }
+
+  _startPing() {
+    this._stopPing();
+    this.pingTimer = setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: 'ping' }));
+      }
+    }, 20000);
+  }
+
+  _stopPing() {
+    if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+  }
+}
+
+const wsManager = new WSManager();
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 4. Global Reactive Store
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const store = reactive({
+  // Auth
+  authenticated: !!localStorage.getItem('ztrade_api_key'),
+  loginKey: '',
+  loginError: '',
+
+  // Navigation
+  page: location.hash.slice(2) || 'dashboard',
+
+  // Node context
+  currentExchange: localStorage.getItem('ztrade_exchange') || 'binance',
+  currentMode: localStorage.getItem('ztrade_mode') || 'live',
+  nodes: [],
+
+  // WebSocket
+  wsConnected: false,
+  wsSnapshot: null,
+
+  // Portfolio
+  portfolio: { total_equity: '0', unrealized_pnl: '0', realized_pnl_today: '0', positions_count: 0, margin_usage_pct: '0%', daily_pnl_pct: '0%' },
+
+  // Positions
+  positions: [],
+
+  // Orders
+  orders: [],
+
+  // Risk
+  riskStatus: null,
+
+  // Alerts
+  alerts: [],
+  alertsTotal: 0,
+
+  // Decisions
+  decisionTraces: [],
+  decisionTotal: 0,
+  decisionTimeline: null,
+  decisionStrategyStats: [],
+
+  // Strategies
+  strategies: [],
+
+  // Market
+  marketSymbols: [],
+  marketCandles: [],
+
+  // Audit
+  auditEntries: [],
+
+  // Backtest
+  bt: { strategy: 'ma_cross', instrument_id: 'BTCUSDT', interval: '1m', start: '2024-01-01', end: '2024-06-01', balance: 10000, leverage: 10 },
+  btResult: null,
+  btRunning: false,
+  btError: null,
+
+  // Config
+  runtimeConfig: null,
+  configEdits: {},
+  configSaving: false,
+
+  // AI
+  aiStatus: null,
+  aiDecisions: [],
+  aiAuditLog: [],
+
+  // Logs
+  logs: [],
+
+  // Confirm dialog
+  confirm: { show: false, title: '', msg: '', ok: null },
+
+  // Command loading
+  cmdLoading: {},
+
+  // Poll timer
+  _pollTimer: null,
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 5. ECharts Helpers
+// ═══════════════════════════════════════════════════════════════════════════════
 
 function makeEquityChart(el, curve) {
-  if (!el || !window.echarts) return;
+  if (!el || !window.echarts || !curve || curve.length === 0) return null;
   const chart = echarts.init(el, 'dark');
   const times = curve.map(([ts]) => new Date(ts).toLocaleDateString());
   const values = curve.map(([, v]) => (+v).toFixed(2));
   chart.setOption({
     backgroundColor: 'transparent',
     grid: { left: 60, right: 20, top: 20, bottom: 30 },
-    tooltip: { trigger: 'axis', formatter: p => `${p[0].name}<br/>$${(+p[0].value).toLocaleString()}` },
+    tooltip: { trigger: 'axis', formatter: p => p[0].name + '<br/>$' + (+p[0].value).toLocaleString() },
     xAxis: { type: 'category', data: times, axisLine: { lineStyle: { color: '#1c2e48' } }, axisLabel: { color: '#435570', fontSize: 10 } },
     yAxis: { type: 'value', axisLabel: { color: '#435570', fontSize: 10, formatter: v => '$' + (+v).toLocaleString() }, splitLine: { lineStyle: { color: '#1c2e48', type: 'dashed' } } },
     series: [{
@@ -57,7 +297,7 @@ function makeEquityChart(el, curve) {
 }
 
 function makeDrawdownChart(el, curve) {
-  if (!el || !window.echarts || curve.length < 2) return;
+  if (!el || !window.echarts || !curve || curve.length < 2) return;
   const chart = echarts.init(el, 'dark');
   let peak = +curve[0][1];
   const drawdowns = curve.map(([ts, v]) => {
@@ -69,7 +309,7 @@ function makeDrawdownChart(el, curve) {
   chart.setOption({
     backgroundColor: 'transparent',
     grid: { left: 60, right: 20, top: 20, bottom: 30 },
-    tooltip: { trigger: 'axis', formatter: p => `${p[0].name}<br/>DD: ${p[0].value}%` },
+    tooltip: { trigger: 'axis', formatter: p => p[0].name + '<br/>DD: ' + p[0].value + '%' },
     xAxis: { type: 'category', data: drawdowns.map(d => d[0]), axisLabel: { color: '#435570', fontSize: 10 }, axisLine: { lineStyle: { color: '#1c2e48' } } },
     yAxis: { type: 'value', axisLabel: { color: '#435570', fontSize: 10, formatter: v => v + '%' }, splitLine: { lineStyle: { color: '#1c2e48', type: 'dashed' } } },
     series: [{
@@ -81,1388 +321,1408 @@ function makeDrawdownChart(el, curve) {
   window.addEventListener('resize', () => chart.resize());
 }
 
-// ── Utilities ──────────────────────────────────────────────────────────────
-
-function fmtPct(v, decimals = 2) {
-  if (v == null) return 'N/A';
-  const n = +v;
-  return (n >= 0 ? '+' : '') + n.toFixed(decimals) + '%';
+function makeTimelineChart(el, data) {
+  if (!el || !window.echarts || !data || !data.buckets || data.buckets.length === 0) return;
+  const chart = echarts.init(el, 'dark');
+  const times = data.buckets.map(b => new Date(b.timestamp_ms).toLocaleTimeString());
+  chart.setOption({
+    backgroundColor: 'transparent',
+    grid: { left: 50, right: 20, top: 30, bottom: 30 },
+    legend: { data: ['Approved', 'Denied', 'Reduced'], textStyle: { color: '#7a91b4', fontSize: 10 }, top: 0 },
+    tooltip: { trigger: 'axis' },
+    xAxis: { type: 'category', data: times, axisLabel: { color: '#435570', fontSize: 10 }, axisLine: { lineStyle: { color: '#1c2e48' } } },
+    yAxis: { type: 'value', axisLabel: { color: '#435570', fontSize: 10 }, splitLine: { lineStyle: { color: '#1c2e48', type: 'dashed' } } },
+    series: [
+      { name: 'Approved', type: 'bar', stack: 'total', data: data.buckets.map(b => b.approved), itemStyle: { color: '#10b981' } },
+      { name: 'Denied', type: 'bar', stack: 'total', data: data.buckets.map(b => b.denied), itemStyle: { color: '#ef4444' } },
+      { name: 'Reduced', type: 'bar', stack: 'total', data: data.buckets.map(b => b.reduced), itemStyle: { color: '#f59e0b' } },
+    ],
+  });
+  window.addEventListener('resize', () => chart.resize());
 }
 
-function fmtUSD(v) {
-  if (v == null) return '—';
-  return '$' + (+v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
+// ═══════════════════════════════════════════════════════════════════════════════
+// 6. Navigation Items
+// ═══════════════════════════════════════════════════════════════════════════════
 
-function fmtTS(ms) {
-  if (!ms) return '—';
-  return new Date(ms).toLocaleTimeString();
-}
+const NAV_ITEMS = [
+  { section: 'MONITOR' },
+  { key: 'dashboard', label: '运维监控', icon: '&#9635;' },
+  { key: 'risk',      label: '风险大脑', icon: '&#9888;' },
+  { section: 'TRADING' },
+  { key: 'positions', label: '仓位管理', icon: '&#9733;' },
+  { key: 'decisions', label: '决策实验室', icon: '&#9881;' },
+  { section: 'ANALYSIS' },
+  { key: 'strategies', label: '策略管理', icon: '&#9874;' },
+  { key: 'market',    label: '实时行情', icon: '&#9672;' },
+  { key: 'backtest',  label: '回测', icon: '&#8635;' },
+  { section: 'SYSTEM' },
+  { key: 'alerts',    label: '告警中心', icon: '&#9872;' },
+  { key: 'audit',     label: '审计日志', icon: '&#9782;' },
+  { key: 'settings',  label: '配置管理', icon: '&#9881;' },
+];
 
-function nodeStateClass(s) {
-  return (s || '').toLowerCase();
-}
+// ═══════════════════════════════════════════════════════════════════════════════
+// 7. Page Components
+// ═══════════════════════════════════════════════════════════════════════════════
 
-function pnlClass(v) {
-  return +v >= 0 ? 'text-green' : 'text-red';
-}
+// ── Dashboard ─────────────────────────────────────────────────────────────────
 
-// ── Main App ───────────────────────────────────────────────────────────────
-
-createApp({
-  // ── Data ────────────────────────────────────────────────────────────────
-  data() {
-    return {
-      // Auth
-      authenticated: !!localStorage.getItem('ztrade_api_key'),
-      loginKey: '',
-      loginError: '',
-
-      page: 'dashboard',
-
-      // Node data
-      nodes: [],
-
-      // Positions
-      positions: [],
-
-      // Orders
-      orders: [],
-
-      // Risk (per exchange)
-      riskData: {},
-
-      // Portfolio
-      portfolio: { total_equity: 0, unrealized_pnl: 0, realized_pnl_today: 0, positions_count: 0, equity_curve: [] },
-
-      // Backtest
-      bt: { strategy: 'ma_cross', instrument_id: 'BTCUSDT', interval: '1m', start: '2024-01-01', end: '2024-06-01', balance: 10000, leverage: 10 },
-      btResult: null,
-      btRunning: false,
-      btError: null,
-
-      // Logs
-      logs: [],
-
-      // WebSocket
-      ws: null,
-      wsConnected: false,
-      wsRetryDelay: 1000,
-
-      // Confirm dialog
-      confirm: { show: false, title: '', msg: '', ok: null },
-
-      // Command loading state
-      cmdLoading: {},
-
-      // AI Console
-      aiStatus: null,
-      aiDecisions: [],
-      aiAuditLog: [],
-
-      // Runtime Config (Track A)
-      runtimeConfig: null,
-      configEdits: {},
-      configSaving: false,
-
-      // Trade Records (Track C)
-      trades: [],
-      tradesExpanded: {},
-
-      // Polling
-      _pollTimer: null,
-    };
+const DashboardPage = defineComponent({
+  name: 'DashboardPage',
+  setup() {
+    const chartRef = ref(null);
+    onMounted(() => {
+      if (store.portfolio.equity_curve) {
+        nextTick(() => makeEquityChart(chartRef.value, store.portfolio.equity_curve));
+      }
+    });
+    return { store, chartRef, fmtUSD, fmtPct, fmtDuration, fmtAgo, stateClass, pnlClass };
   },
-
-  // ── Computed ─────────────────────────────────────────────────────────────
-  computed: {
-    primaryNode() {
-      return this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || null;
-    },
-    totalEquity() {
-      return this.portfolio.total_equity || 0;
-    },
-    todayPnl() {
-      return this.portfolio.realized_pnl_today || 0;
-    },
-    equityCurve() {
-      return this.portfolio.equity_curve || [];
-    },
-    openPositionsCount() {
-      return this.positions.length;
-    },
-    runningNodeCount() {
-      return this.nodes.filter(n => n.state === 'RUNNING').length;
-    },
-  },
-
-  // ── Lifecycle ─────────────────────────────────────────────────────────────
-  async mounted() {
-    window._ztrade_app = this;
-    if (!this.authenticated) return;  // wait for login
-    await this.fetchAll();
-    this.connectWS();
-    this._pollTimer = setInterval(() => this.fetchAll(), 10000);
-  },
-
-  beforeUnmount() {
-    clearInterval(this._pollTimer);
-    if (this.ws) this.ws.close();
-  },
-
-  // ── Methods ───────────────────────────────────────────────────────────────
-  methods: {
-
-    // ── Auth ─────────────────────────────────────────────────────────────────
-    async doLogin() {
-      if (!this.loginKey.trim()) {
-        this.loginError = '请输入 API Key';
-        return;
-      }
-      // If no ZTRADE_API_KEY is configured on server, any key passes.
-      // Try a lightweight request to validate.
-      localStorage.setItem('ztrade_api_key', this.loginKey.trim());
-      try {
-        await api('GET', '/nodes');
-        this.authenticated = true;
-        this.loginError = '';
-        window._ztrade_app = this;
-        await this.fetchAll();
-        this.connectWS();
-      } catch (e) {
-        localStorage.removeItem('ztrade_api_key');
-        this.loginError = e.message.includes('Unauthorized') ? 'API Key 错误' : ('连接失败: ' + e.message);
-      }
-    },
-
-    doLogout() {
-      localStorage.removeItem('ztrade_api_key');
-      this.authenticated = false;
-      this.loginKey = '';
-      this.loginError = '';
-      if (this.ws) { this.ws.close(); this.ws = null; }
-    },
-
-    // ── Navigation ──────────────────────────────────────────────────────────
-    nav(p) {
-      this.page = p;
-      // Render charts after DOM update
-      if (p === 'dashboard') nextTick(() => this.renderDashboardCharts());
-      if (p === 'backtest' && this.btResult) nextTick(() => this.renderBtCharts());
-      if (p === 'config') nextTick(() => this.loadConfig());
-      if (p === 'trades') nextTick(() => this.loadTrades());
-    },
-
-    // ── Fetch ────────────────────────────────────────────────────────────────
-    async fetchAll() {
-      await Promise.allSettled([
-        this.fetchNodes(),
-        this.fetchPositions(),
-        this.fetchOrders(),
-      ]);
-    },
-
-    async fetchNodes() {
-      try { this.nodes = await get('/nodes'); }
-      catch { this.addLog('ERROR', 'Failed to fetch nodes'); }
-    },
-
-    async fetchPositions() {
-      try { this.positions = await get('/positions'); }
-      catch { /* silent */ }
-    },
-
-    async fetchOrders() {
-      try { this.orders = (await get('/orders?limit=50')).slice(0, 50); }
-      catch { /* silent */ }
-    },
-
-    async fetchRisk(exchange) {
-      try {
-        const r = await get(`/risk/${exchange}`);
-        this.riskData = { ...this.riskData, [exchange]: r };
-      } catch { /* node may not be in-process */ }
-    },
-
-    // ── Commands ─────────────────────────────────────────────────────────────
-    askCommand(exchange, type) {
-      const labels = { SHUTDOWN: '关闭', RESTART: '重启', PAUSE: '暂停', RESUME: '恢复' };
-      const danger = ['SHUTDOWN', 'RESTART'];
-      this.confirm = {
-        show: true,
-        title: `${labels[type] || type} — ${exchange}`,
-        msg: `确认要对节点 "${exchange}" 发送 ${type} 命令吗？`,
-        ok: () => this.sendCommand(exchange, type),
-      };
-    },
-
-    async sendCommand(exchange, type) {
-      this.confirm.show = false;
-      const key = `${exchange}_${type}`;
-      this.cmdLoading[key] = true;
-      try {
-        const res = await post(`/nodes/${exchange}/command`, { type });
-        this.addLog('INFO', `${exchange}: ${type} → ${res.message}`);
-        setTimeout(() => this.fetchNodes(), 1000);
-      } catch (e) {
-        this.addLog('ERROR', `${exchange}: ${type} failed — ${e.message}`);
-      } finally {
-        this.cmdLoading[key] = false;
-      }
-    },
-
-    // ── Backtest ──────────────────────────────────────────────────────────────
-    async runBacktest() {
-      this.btRunning = true;
-      this.btResult = null;
-      this.btError = null;
-      try {
-        this.btResult = await post('/backtest', this.bt);
-        nextTick(() => this.renderBtCharts());
-      } catch (e) {
-        this.btError = e.message;
-      } finally {
-        this.btRunning = false;
-      }
-    },
-
-    // ── Charts ────────────────────────────────────────────────────────────────
-    renderDashboardCharts() {
-      makeEquityChart(this.$refs.dashChart, this.equityCurve);
-    },
-
-    renderBtCharts() {
-      if (!this.btResult) return;
-      makeEquityChart(this.$refs.btEquityChart, this.btResult.equity_curve || []);
-      makeDrawdownChart(this.$refs.btDdChart, this.btResult.equity_curve || []);
-    },
-
-    // ── WebSocket ─────────────────────────────────────────────────────────────
-    connectWS() {
-      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      const url = `${proto}://${location.host}/ws`;
-      this.ws = new WebSocket(url);
-
-      this.ws.onopen = () => {
-        this.wsConnected = true;
-        this.wsRetryDelay = 1000;
-        this.addLog('INFO', 'WebSocket connected');
-      };
-
-      this.ws.onclose = () => {
-        this.wsConnected = false;
-        const delay = this.wsRetryDelay;
-        this.addLog('WARN', `WebSocket disconnected — reconnecting in ${(delay / 1000).toFixed(0)}s`);
-        setTimeout(() => this.connectWS(), delay);
-        this.wsRetryDelay = Math.min(delay * 2, 30000);
-      };
-
-      this.ws.onerror = () => {
-        this.wsConnected = false;
-      };
-
-      this.ws.onmessage = (e) => {
-        try {
-          const msg = JSON.parse(e.data);
-          this.handleWsMsg(msg);
-        } catch { /* ignore bad frames */ }
-      };
-
-      // Ping keepalive
-      setInterval(() => {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ type: 'ping' }));
-        }
-      }, 20000);
-    },
-
-    handleWsMsg(msg) {
-      if (msg.type === 'snapshot') {
-        const d = msg.data;
-        if (d.nodes) this.nodes = d.nodes;
-        if (d.positions) this.positions = d.positions;
-        if (d.portfolio) this.portfolio = { ...this.portfolio, ...d.portfolio };
-      } else if (msg.type === 'event') {
-        this.addLog('INFO', `[${msg.event_type}] ${JSON.stringify(msg.data).slice(0, 80)}`);
-        if (msg.event_type === 'order_filled') this.fetchOrders();
-      }
-    },
-
-    // ── Logs ──────────────────────────────────────────────────────────────────
-    addLog(level, msg) {
-      const now = new Date().toLocaleTimeString('en-US', { hour12: false });
-      this.logs.unshift({ ts: now, level, msg });
-      if (this.logs.length > 200) this.logs.pop();
-    },
-
-    clearLogs() { this.logs = []; },
-
-    // ── Formatters ────────────────────────────────────────────────────────────
-    fmtUSD, fmtPct, fmtTS,
-    nodeStateClass, pnlClass,
-
-    dotClass(s) {
-      const m = { connected: 'running', disconnected: 'stopped', reconnecting: 'degraded' };
-      return 'dot ' + (m[s] || 'stopped');
-    },
-
-    ruleBarW(rule) {
-      const v = rule.current_value;
-      if (!v) return 0;
-      const n = parseFloat(v);
-      const limit = parseFloat(rule.limit) || 100;
-      return Math.min(Math.abs(n / limit) * 100, 100);
-    },
-
-    // ── Risk page ─────────────────────────────────────────────────────────────
-    async openRiskPage() {
-      this.nav('risk');
-      for (const node of this.nodes) {
-        await this.fetchRisk(node.exchange);
-      }
-    },
-
-    // ── System page ───────────────────────────────────────────────────────────
-    openSystemPage() {
-      this.nav('system');
-      this.fetchNodes();
-    },
-
-    // ── AI Console ────────────────────────────────────────────────────────────
-    openAIPage() {
-      this.nav('ai');
-      this.loadAI();
-    },
-
-    async loadAI() {
-      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange || 'binance';
-      try {
-        const status = await get(`/ai/${ex}/status`);
-        this.aiStatus = status;
-        this.aiDecisions = status.recent_decisions || [];
-      } catch (e) {
-        console.warn('AI status load failed:', e);
-      }
-      try {
-        this.aiAuditLog = await get(`/ai/${ex}/audit?n=20`);
-      } catch (e) {
-        console.warn('AI audit load failed:', e);
-      }
-    },
-
-    async approveAction(actionId) {
-      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange || 'binance';
-      try {
-        await post(`/ai/${ex}/action/${actionId}`, { approve: true, reason: '' });
-        await this.loadAI();
-      } catch (e) {
-        this.addLog('ERROR', `Approve action failed: ${e.message}`);
-      }
-    },
-
-    async rejectAction(actionId) {
-      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange || 'binance';
-      const reason = prompt('拒绝原因（可选）:') || 'manual_ui';
-      try {
-        await post(`/ai/${ex}/action/${actionId}`, { approve: false, reason });
-        await this.loadAI();
-      } catch (e) {
-        this.addLog('ERROR', `Reject action failed: ${e.message}`);
-      }
-    },
-
-    // ── Runtime Config (Track A) ──────────────────────────────────────────────
-    openConfigPage() {
-      this.nav('config');
-    },
-
-    async loadConfig() {
-      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange;
-      if (!ex) return;
-      try {
-        const data = await get(`/config/${ex}`);
-        this.runtimeConfig = data;
-        // Initialize editable values from current params
-        this.configEdits = { ...data.params };
-      } catch (e) {
-        this.addLog('WARN', `Config load failed: ${e.message}`);
-      }
-    },
-
-    async saveConfig() {
-      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange;
-      if (!ex) return;
-      this.configSaving = true;
-      try {
-        // Convert all values to float
-        const params = {};
-        for (const [k, v] of Object.entries(this.configEdits)) {
-          params[k] = parseFloat(v);
-        }
-        const data = await api('PUT', `/config/${ex}`, { params });
-        this.runtimeConfig = data;
-        this.configEdits = { ...data.params };
-        this.addLog('INFO', `${ex}: 风控参数已更新`);
-      } catch (e) {
-        this.addLog('ERROR', `Config save failed: ${e.message}`);
-      } finally {
-        this.configSaving = false;
-      }
-    },
-
-    async resetConfig() {
-      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange;
-      if (!ex) return;
-      try {
-        const data = await api('DELETE', `/config/${ex}/reset`);
-        this.runtimeConfig = data;
-        this.configEdits = { ...data.params };
-        this.addLog('INFO', `${ex}: 风控参数已重置为默认值`);
-      } catch (e) {
-        this.addLog('ERROR', `Config reset failed: ${e.message}`);
-      }
-    },
-
-    configLabel(key) {
-      const labels = {
-        max_daily_loss_pct: '日最大亏损 % (R1)',
-        single_risk_pct: '单笔最大风险 % (R2)',
-        max_symbol_position_pct: '单品种最大仓位 % (R3)',
-        symbol_daily_loss_pct: '单品种日亏损 % (R4)',
-        max_margin_utilization: '保证金利用率上限 % (R5)',
-        same_dir_exposure_pct: '同向暴露上限 % (R6)',
-      };
-      return labels[key] || key;
-    },
-
-    configRange(key) {
-      const limits = {
-        max_daily_loss_pct: [0.1, 50],
-        single_risk_pct: [0.1, 20],
-        max_symbol_position_pct: [1, 100],
-        symbol_daily_loss_pct: [0.1, 20],
-        max_margin_utilization: [10, 100],
-        same_dir_exposure_pct: [1, 100],
-      };
-      return limits[key] || [0, 100];
-    },
-
-    // ── Trade Records (Track C) ───────────────────────────────────────────────
-    openTradesPage() {
-      this.nav('trades');
-    },
-
-    async loadTrades() {
-      const ex = (this.nodes.find(n => n.state === 'RUNNING') || this.nodes[0] || {}).exchange;
-      if (!ex) return;
-      try {
-        this.trades = await get(`/trades/${ex}?limit=50`);
-      } catch (e) {
-        this.addLog('WARN', `Trades load failed: ${e.message}`);
-      }
-    },
-
-    toggleTrade(id) {
-      this.tradesExpanded = { ...this.tradesExpanded, [id]: !this.tradesExpanded[id] };
-    },
-
-    fmtUptime(s) {
-      if (s == null) return '—';
-      const d = Math.floor(s / 86400);
-      const h = Math.floor((s % 86400) / 3600);
-      const m = Math.floor((s % 3600) / 60);
-      if (d > 0) return `${d}d ${h}h ${m}m`;
-      if (h > 0) return `${h}h ${m}m`;
-      return `${m}m`;
-    },
-
-    fmtIso(s) {
-      if (!s) return '—';
-      try { return new Date(s).toLocaleString('zh-CN', { hour12: false }); }
-      catch { return s; }
-    },
-
-    // ── Audit log formatters ────────────────────────────────────────────────
-    auditEventLabel(eventType) {
-      const map = {
-        anomaly_detected: '异常检测',
-        recommendation_received: 'AI 建议',
-        action_executed: '动作执行',
-        action_rejected: '动作拒绝',
-        action_auto_approved: '自动批准',
-        action_expired: '动作超时',
-      };
-      return map[eventType] || eventType;
-    },
-
-    auditEventIcon(eventType) {
-      const map = {
-        anomaly_detected: '🔍',
-        recommendation_received: '💡',
-        action_executed: '⚡',
-        action_rejected: '❌',
-        action_auto_approved: '✅',
-        action_expired: '⏰',
-      };
-      return map[eventType] || '📋';
-    },
-
-    auditEventColor(eventType) {
-      const map = {
-        anomaly_detected: '#ffa502',
-        recommendation_received: '#3b82f6',
-        action_executed: '#00d4aa',
-        action_rejected: '#ff4757',
-        action_auto_approved: '#00d4aa',
-        action_expired: '#8892a4',
-      };
-      return map[eventType] || 'var(--text-secondary)';
-    },
-
-    auditSummary(entry) {
-      const d = entry.data || {};
-      const t = entry.event_type;
-      if (t === 'anomaly_detected') {
-        const typeLabels = {
-          high_rejection_rate: '信号拒绝率过高',
-          max_drawdown_breach: '最大回撤突破',
-          position_limit_breach: '持仓超限',
-          consecutive_losses: '连续亏损',
-        };
-        const label = typeLabels[d.anomaly_type] || d.anomaly_type;
-        const sev = ['', '低', '中', '高'][d.severity] || d.severity;
-        const detail = d.data || {};
-        let extra = '';
-        if (detail.rate != null) extra = `  |  比率: ${(detail.rate * 100).toFixed(0)}%`;
-        if (detail.drawdown != null) extra = `  |  回撤: ${(detail.drawdown * 100).toFixed(1)}%`;
-        return `${label}  ·  严重度: ${sev}${extra}`;
-      }
-      if (t === 'recommendation_received') {
-        const tierLabels = { 1: '自动执行', 2: '通知后执行', 3: '需审批' };
-        return `${d.action_type || '—'}  ·  层级: T${d.tier} (${tierLabels[d.tier] || d.tier})  ·  ${d.reasoning || ''}`;
-      }
-      if (t === 'action_executed') {
-        const tierLabels = { 1: '自动', 2: '通知', 3: '审批' };
-        return `${d.action_type || '—'} [${d.action_id || '—'}]  ·  T${d.tier} ${tierLabels[d.tier] || ''}  ✓ 已执行`;
-      }
-      if (t === 'action_rejected') {
-        return `[${d.action_id || '—'}]  拒绝原因: ${d.reason || '手动'}`;
-      }
-      if (t === 'action_auto_approved') {
-        return `[${d.action_id || '—'}]  超时自动批准`;
-      }
-      if (t === 'action_expired') {
-        return `[${d.action_id || '—'}]  超时自动拒绝`;
-      }
-      // Fallback: pretty key-value pairs
-      return Object.entries(d).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('  ·  ');
-    },
-
-    tradeSummary() {
-      const closed = this.trades.filter(t => !t.is_open);
-      if (!closed.length) return null;
-      const wins = closed.filter(t => (parseFloat(t.net_pnl) || 0) > 0).length;
-      const total_pnl = closed.reduce((a, t) => a + (parseFloat(t.net_pnl) || 0), 0);
-      return {
-        total: closed.length,
-        win_rate: closed.length ? (wins / closed.length * 100).toFixed(1) : 0,
-        total_pnl: total_pnl.toFixed(2),
-      };
-    },
-  },
-
-  // ── Template ──────────────────────────────────────────────────────────────
   template: `
-<!-- ── Login Screen ─────────────────────────────────────────────── -->
-<div v-if="!authenticated" class="login-screen">
-  <div class="login-box">
-    <div class="login-logo">
-      <div class="logo-mark" style="font-size:2rem;margin-bottom:8px">Z</div>
-      <div style="font-size:1.4rem;font-weight:700;color:var(--text-primary)">Z<span style="color:var(--accent)">-Trade</span></div>
-      <div style="color:var(--text-muted);font-size:0.85rem;margin-top:4px">OKX 自动化交易系统</div>
-    </div>
-    <div style="margin-top:32px">
-      <div style="color:var(--text-secondary);font-size:0.85rem;margin-bottom:6px">API Key</div>
-      <input
-        v-model="loginKey"
-        type="password"
-        placeholder="输入管理 API Key..."
-        style="width:100%;padding:10px 12px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);font-size:0.95rem;outline:none;box-sizing:border-box"
-        @keyup.enter="doLogin"
-        @input="loginError=''"
-      />
-      <div v-if="loginError" style="color:#ff4757;font-size:0.8rem;margin-top:6px">{{ loginError }}</div>
-      <button
-        class="btn"
-        style="width:100%;margin-top:14px;padding:10px;font-size:0.95rem"
-        @click="doLogin"
-      >连接</button>
-      <div style="color:var(--text-muted);font-size:0.75rem;margin-top:12px;text-align:center">
-        未配置 ZTRADE_API_KEY 时直接点击连接即可
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- ── Main Dashboard (authenticated) ───────────────────────────── -->
-<div v-else class="layout">
-
-  <!-- ── Sidebar ──────────────────────────────────────────────── -->
-  <aside class="sidebar">
-    <div class="sidebar-logo">
-      <div class="logo-mark">Z</div>
-      <div class="logo-text">Z<span>-Trade</span></div>
-    </div>
-
-    <nav class="sidebar-nav">
-      <div class="nav-section">监控</div>
-      <div class="nav-item" :class="{active: page==='dashboard'}" @click="nav('dashboard')">
-        <span class="nav-icon">⬛</span><span class="nav-label">总览</span>
-      </div>
-      <div class="nav-item" :class="{active: page==='positions'}" @click="nav('positions')">
-        <span class="nav-icon">📈</span><span class="nav-label">持仓</span>
-        <span class="nav-badge" v-if="openPositionsCount">{{openPositionsCount}}</span>
-      </div>
-      <div class="nav-item" :class="{active: page==='orders'}" @click="nav('orders')">
-        <span class="nav-icon">📋</span><span class="nav-label">订单</span>
-      </div>
-      <div class="nav-item" :class="{active: page==='trades'}" @click="openTradesPage()">
-        <span class="nav-icon">📝</span><span class="nav-label">交易记录</span>
-      </div>
-      <div class="nav-item" :class="{active: page==='risk'}" @click="openRiskPage()">
-        <span class="nav-icon">🛡</span><span class="nav-label">风控</span>
+    <div>
+      <div class="page-header">
+        <div class="page-title">运维监控中枢</div>
+        <div class="page-sub">OpsMonitor</div>
       </div>
 
-      <div class="nav-section">配置</div>
-      <div class="nav-item" :class="{active: page==='config'}" @click="openConfigPage()">
-        <span class="nav-icon">⚙</span><span class="nav-label">参数配置</span>
+      <!-- Stat Cards -->
+      <div class="grid-4">
+        <div class="stat-card card-hover animate-fade-in-up">
+          <div class="stat-label">TOTAL EQUITY</div>
+          <div class="stat-value">{{ fmtUSD(store.portfolio.total_equity) }}</div>
+          <div class="stat-sub">{{ store.positions.length }} positions</div>
+        </div>
+        <div class="stat-card card-hover animate-fade-in-up animate-delay-1">
+          <div class="stat-label">UNREALIZED PNL</div>
+          <div class="stat-value" :class="pnlClass(store.portfolio.unrealized_pnl)">{{ fmtUSD(store.portfolio.unrealized_pnl) }}</div>
+          <div class="stat-sub">{{ store.portfolio.daily_pnl_pct || '0%' }} today</div>
+        </div>
+        <div class="stat-card card-hover animate-fade-in-up animate-delay-2">
+          <div class="stat-label">RUNNING NODES</div>
+          <div class="stat-value">{{ store.nodes.filter(n => n.state === 'RUNNING').length }} / {{ store.nodes.length }}</div>
+          <div class="stat-sub">{{ store.wsConnected ? 'WS Connected' : 'WS Disconnected' }}</div>
+        </div>
+        <div class="stat-card card-hover animate-fade-in-up animate-delay-3">
+          <div class="stat-label">MARGIN USAGE</div>
+          <div class="stat-value">{{ store.portfolio.margin_usage_pct || '0%' }}</div>
+          <div class="stat-sub">Margin utilization</div>
+        </div>
       </div>
 
-      <div class="nav-section">工具</div>
-      <div class="nav-item" :class="{active: page==='backtest'}" @click="nav('backtest')">
-        <span class="nav-icon">🔬</span><span class="nav-label">回测</span>
-      </div>
-      <div class="nav-item" :class="{active: page==='system'}" @click="openSystemPage()">
-        <span class="nav-icon">🖥</span><span class="nav-label">系统</span>
-      </div>
-      <div class="nav-item" :class="{active: page==='ai'}" @click="openAIPage()">
-        <span class="nav-icon">🤖</span><span class="nav-label">AI 控制台</span>
-        <span class="nav-badge" v-if="aiStatus && aiStatus.pending_count > 0">{{aiStatus.pending_count}}</span>
-      </div>
-    </nav>
-
-    <div class="sidebar-footer">
-      <div class="ws-status">
-        <span :class="wsConnected ? 'dot ws' : 'dot ws off'"></span>
-        {{ wsConnected ? 'Live' : 'Offline' }}
-      </div>
-      <div style="margin-top:8px;display:flex;align-items:center;gap:8px">
-        <span style="color:var(--text-muted);font-size:0.75rem">v1.0.0</span>
-        <button class="btn btn-ghost btn-sm" style="margin-left:auto;font-size:0.75rem;padding:2px 8px" @click="doLogout">退出</button>
-      </div>
-    </div>
-  </aside>
-
-  <!-- ── Main ─────────────────────────────────────────────────── -->
-  <div class="main">
-
-    <!-- Top bar -->
-    <header class="topbar">
-      <div class="topbar-title">
-        {{ {dashboard:'总览', positions:'持仓', orders:'订单', trades:'交易记录', risk:'风控', config:'参数配置', backtest:'回测', system:'系统控制', ai:'AI 控制台'}[page] }}
-      </div>
-      <div class="topbar-spacer"></div>
-      <div class="node-chip" v-for="n in nodes" :key="n.exchange">
-        <span :class="'dot ' + nodeStateClass(n.state)"></span>
-        {{ n.exchange }} — {{ n.mode }}
-        <span class="badge" :class="nodeStateClass(n.state)" style="margin-left:4px">{{ n.state }}</span>
-      </div>
-      <div class="node-chip" v-if="!nodes.length" style="color:var(--text-muted)">
-        <span class="dot"></span> 无节点
-      </div>
-    </header>
-
-    <!-- Content -->
-    <main class="content">
-
-      <!-- ════════════ DASHBOARD ════════════ -->
-      <div v-show="page==='dashboard'">
-        <div class="grid-4">
-          <div class="stat-card">
-            <div class="stat-label">账户净值</div>
-            <div class="stat-value">{{ fmtUSD(totalEquity) }}</div>
-            <div class="stat-sub text-muted">所有节点合计</div>
+      <!-- Node Cards -->
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-title">TRADING NODES</div>
+        <div v-if="store.nodes.length === 0" class="empty">No nodes registered</div>
+        <div v-for="node in store.nodes" :key="node.node_id" class="node-card">
+          <div class="node-card-header">
+            <span class="dot" :class="stateClass(node.state)"></span>
+            <span class="node-name">{{ node.exchange }}</span>
+            <span class="badge" :class="stateClass(node.state)">{{ node.state }}</span>
+            <span class="node-mode">{{ node.mode }}</span>
+            <span v-if="node.risk_state" class="badge" :class="node.risk_state === 'HALTED' ? 'halted' : 'ready'" style="margin-left:8px">{{ node.risk_state }}</span>
+            <span class="node-hb">{{ node.uptime_s ? fmtDuration(node.uptime_s) : '-' }} uptime</span>
           </div>
-          <div class="stat-card">
-            <div class="stat-label">今日盈亏</div>
-            <div class="stat-value" :class="pnlClass(todayPnl)">{{ fmtUSD(todayPnl) }}</div>
-            <div class="stat-sub text-muted">已实现</div>
+          <div class="conn-grid">
+            <div class="conn-item"><span class="dot" :class="node.connections && node.connections.market_ws === 'connected' ? 'running' : 'stopped'" style="width:5px;height:5px"></span> Market WS</div>
+            <div class="conn-item"><span class="dot" :class="node.connections && node.connections.private_ws === 'connected' ? 'running' : 'stopped'" style="width:5px;height:5px"></span> Private WS</div>
+            <div class="conn-item"><span class="dot" :class="node.connections && node.connections.redis === 'connected' ? 'running' : 'stopped'" style="width:5px;height:5px"></span> Redis</div>
           </div>
-          <div class="stat-card">
-            <div class="stat-label">持仓数</div>
-            <div class="stat-value">{{ openPositionsCount }}</div>
-            <div class="stat-sub text-muted">开仓中</div>
+          <div style="font-size:11px;color:var(--text-muted)">
+            Symbols: {{ (node.symbols || []).join(', ') || 'none' }}
+            <span v-if="node.active_positions != null" style="margin-left:12px">Positions: {{ node.active_positions }}</span>
           </div>
-          <div class="stat-card">
-            <div class="stat-label">运行节点</div>
-            <div class="stat-value text-green">{{ runningNodeCount }}</div>
-            <div class="stat-sub text-muted">共 {{ nodes.length }} 个</div>
+        </div>
+      </div>
+
+      <!-- Positions Summary + Equity Chart -->
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">OPEN POSITIONS</div>
+          <div v-if="store.positions.length === 0" class="empty">No open positions</div>
+          <div class="table-wrap" v-else>
+            <table>
+              <thead><tr><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>PnL</th></tr></thead>
+              <tbody>
+                <tr v-for="p in store.positions.slice(0, 10)" :key="p.position_id">
+                  <td>{{ p.instrument_id }}</td>
+                  <td><span class="badge" :class="(p.side||'').toLowerCase()">{{ p.side }}</span></td>
+                  <td>{{ p.quantity }}</td>
+                  <td>{{ fmtPrice(p.avg_entry_price) }}</td>
+                  <td :class="pnlClass(p.unrealized_pnl)">{{ fmtUSD(p.unrealized_pnl) }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
+        </div>
+        <div class="card">
+          <div class="card-title">EQUITY CURVE</div>
+          <div ref="chartRef" class="chart-box"></div>
+        </div>
+      </div>
+
+      <!-- Log Stream -->
+      <div class="card" style="margin-top:16px">
+        <div class="card-title" style="display:flex;align-items:center;justify-content:space-between">
+          EVENT LOG
+          <button class="btn btn-ghost btn-sm" @click="store.logs = []">Clear</button>
+        </div>
+        <div class="log-stream">
+          <div v-for="(l, i) in store.logs.slice(0, 100)" :key="i" class="log-line">
+            <span class="log-ts">{{ l.ts }}</span>
+            <span :class="'log-lvl-' + l.level">{{ l.level }}</span>
+            <span class="log-msg"> {{ l.msg }}</span>
+          </div>
+          <div v-if="store.logs.length === 0" class="empty">No events yet</div>
+        </div>
+      </div>
+    </div>
+  `,
+});
+
+// ── Positions Page ────────────────────────────────────────────────────────────
+
+const PositionsPage = defineComponent({
+  name: 'PositionsPage',
+  setup() {
+    return { store, fmtUSD, fmtPrice, fmtPct, pnlClass };
+  },
+  template: `
+    <div>
+      <div class="page-header">
+        <div class="page-title">仓位管理</div>
+        <div class="page-sub">PositionLife</div>
+      </div>
+
+      <!-- Summary -->
+      <div class="grid-3" style="margin-bottom:16px">
+        <div class="stat-card">
+          <div class="stat-label">OPEN POSITIONS</div>
+          <div class="stat-value">{{ store.positions.length }}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">TOTAL UNREALIZED PNL</div>
+          <div class="stat-value" :class="pnlClass(store.portfolio.unrealized_pnl)">{{ fmtUSD(store.portfolio.unrealized_pnl) }}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">MARGIN USAGE</div>
+          <div class="stat-value">{{ store.portfolio.margin_usage_pct || '0%' }}</div>
+        </div>
+      </div>
+
+      <!-- Positions Table -->
+      <div class="card">
+        <div class="card-title">ALL POSITIONS</div>
+        <div v-if="store.positions.length === 0" class="empty">No open positions</div>
+        <div class="table-wrap" v-else>
+          <table>
+            <thead>
+              <tr>
+                <th>Symbol</th><th>Strategy</th><th>Side</th><th>Qty</th>
+                <th>Entry</th><th>Current</th><th>PnL</th><th>PnL %</th>
+                <th>TP</th><th>SL</th><th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="p in store.positions" :key="p.position_id">
+                <td>{{ p.instrument_id }}</td>
+                <td style="color:var(--text-secondary)">{{ p.strategy_id }}</td>
+                <td><span class="badge" :class="(p.side||'').toLowerCase()">{{ p.side }}</span></td>
+                <td>{{ p.quantity }}</td>
+                <td>{{ fmtPrice(p.avg_entry_price) }}</td>
+                <td>{{ fmtPrice(p.current_price) }}</td>
+                <td :class="pnlClass(p.unrealized_pnl)">{{ fmtUSD(p.unrealized_pnl) }}</td>
+                <td :class="pnlClass(p.unrealized_pnl)">{{ p.unrealized_pnl_pct || '-' }}</td>
+                <td>{{ p.bracket && p.bracket.tp_price ? fmtPrice(p.bracket.tp_price) : '-' }}</td>
+                <td>{{ p.bracket && p.bracket.sl_price ? fmtPrice(p.bracket.sl_price) : (p.stop_loss ? fmtPrice(p.stop_loss) : '-') }}</td>
+                <td>
+                  <button class="btn btn-danger btn-sm" @click="$emit('close-position', p)">Close</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `,
+});
+
+// ── Risk Page ─────────────────────────────────────────────────────────────────
+
+const RiskPage = defineComponent({
+  name: 'RiskPage',
+  setup() {
+    const loading = ref(false);
+
+    async function loadRisk() {
+      loading.value = true;
+      try {
+        store.riskStatus = await get('/risk/' + store.currentExchange + '?mode=' + store.currentMode);
+      } catch (e) {
+        addLog('ERROR', 'Risk load failed: ' + e.message);
+      } finally {
+        loading.value = false;
+      }
+    }
+
+    async function emergencyStop() {
+      store.confirm = {
+        show: true,
+        title: 'EMERGENCY STOP',
+        msg: 'This will HALT the risk engine and pause all trading. Are you sure?',
+        ok: async () => {
+          store.confirm.show = false;
+          try {
+            await post('/risk/' + store.currentExchange + '/emergency?mode=' + store.currentMode, { reason: 'Manual emergency stop from UI' });
+            addLog('WARN', 'Emergency stop initiated');
+            await loadRisk();
+          } catch (e) {
+            addLog('ERROR', 'Emergency stop failed: ' + e.message);
+          }
+        },
+      };
+    }
+
+    async function resumeTrading() {
+      store.confirm = {
+        show: true,
+        title: 'Resume Trading',
+        msg: 'Resume from HALTED state? Trading will restart.',
+        ok: async () => {
+          store.confirm.show = false;
+          try {
+            await post('/risk/' + store.currentExchange + '/resume?mode=' + store.currentMode, { reason: 'Manual resume from UI', confirm: 'CONFIRM' });
+            addLog('INFO', 'Resume command sent');
+            await loadRisk();
+          } catch (e) {
+            addLog('ERROR', 'Resume failed: ' + e.message);
+          }
+        },
+      };
+    }
+
+    onMounted(() => loadRisk());
+
+    return { store, loading, loadRisk, emergencyStop, resumeTrading, fmtPct, riskBarClass };
+  },
+  template: `
+    <div>
+      <div class="page-header">
+        <div class="page-title">风险合规大脑</div>
+        <div class="page-sub">RiskBrain</div>
+        <div style="margin-left:auto" class="btn-group">
+          <button class="btn btn-ghost btn-sm" @click="loadRisk"><span v-if="loading" class="spinner"></span> Refresh</button>
+          <button v-if="store.riskStatus && store.riskStatus.engine_state !== 'HALTED'" class="btn btn-danger btn-sm" @click="emergencyStop">Emergency Stop</button>
+          <button v-if="store.riskStatus && store.riskStatus.engine_state === 'HALTED'" class="btn btn-warn btn-sm" @click="resumeTrading">Resume Trading</button>
+        </div>
+      </div>
+
+      <!-- Engine State Banner -->
+      <div v-if="store.riskStatus" class="card" style="margin-bottom:16px">
+        <div style="display:flex;align-items:center;gap:16px">
+          <div>
+            <span class="badge" :class="store.riskStatus.engine_state === 'HALTED' ? 'halted' : 'ready'" style="font-size:14px;padding:6px 16px">
+              {{ store.riskStatus.engine_state }}
+            </span>
+          </div>
+          <div class="stat-card" style="flex:1;margin:0">
+            <div class="stat-label">DAILY PNL</div>
+            <div class="stat-value" :class="pnlClass(store.riskStatus.daily_pnl_pct)" style="font-size:18px">{{ fmtPct(store.riskStatus.daily_pnl_pct) }}</div>
+          </div>
+          <div class="stat-card" style="flex:1;margin:0">
+            <div class="stat-label">MARGIN USAGE</div>
+            <div class="stat-value" style="font-size:18px">{{ fmtPct(store.riskStatus.margin_usage_pct) }}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Rule Cards -->
+      <div class="card" v-if="store.riskStatus">
+        <div class="card-title">RISK RULES (R1-R8)</div>
+        <div v-for="rule in store.riskStatus.rules" :key="rule.rule_id" class="risk-rule">
+          <span class="badge" :class="(rule.status || 'pass').toLowerCase()" style="width:50px;text-align:center">{{ rule.status }}</span>
+          <span class="risk-rule-name">{{ rule.rule_id }} - {{ rule.name }}</span>
+          <div class="progress-bar">
+            <div class="progress-fill" :class="riskBarClass(rule.usage_pct)" :style="{ width: Math.min(rule.usage_pct || 0, 100) + '%' }"></div>
+          </div>
+          <span class="risk-rule-value" :class="riskBarClass(rule.usage_pct) === 'fail' ? 'text-red' : ''">{{ rule.usage_pct != null ? rule.usage_pct + '%' : 'N/A' }}</span>
+        </div>
+      </div>
+
+      <div v-if="!store.riskStatus && !loading" class="empty">No risk data available. Select a running node.</div>
+    </div>
+  `,
+});
+
+// ── Decisions Page ────────────────────────────────────────────────────────────
+
+const DecisionsPage = defineComponent({
+  name: 'DecisionsPage',
+  setup() {
+    const loading = ref(false);
+    const filters = reactive({ symbol: '', strategy: '', limit: 50 });
+    const timelineRef = ref(null);
+
+    async function loadTraces() {
+      loading.value = true;
+      try {
+        let qs = '?limit=' + filters.limit;
+        if (filters.symbol) qs += '&symbol=' + encodeURIComponent(filters.symbol);
+        if (filters.strategy) qs += '&strategy=' + encodeURIComponent(filters.strategy);
+        const res = await get('/decisions/traces' + qs);
+        store.decisionTraces = res.items || res || [];
+        store.decisionTotal = res.total || store.decisionTraces.length;
+      } catch (e) {
+        addLog('ERROR', 'Decision traces load failed: ' + e.message);
+      } finally {
+        loading.value = false;
+      }
+    }
+
+    async function loadTimeline() {
+      try {
+        const data = await get('/decisions/stats/timeline?granularity=1h');
+        store.decisionTimeline = data;
+        nextTick(() => makeTimelineChart(timelineRef.value, data));
+      } catch { /* silent */ }
+    }
+
+    async function loadStrategyStats() {
+      try {
+        const data = await get('/decisions/stats/by-strategy');
+        store.decisionStrategyStats = data.strategies || [];
+      } catch { /* silent */ }
+    }
+
+    onMounted(() => {
+      loadTraces();
+      loadTimeline();
+      loadStrategyStats();
+    });
+
+    return { store, loading, filters, timelineRef, loadTraces, fmtTS, fmtTime };
+  },
+  template: `
+    <div>
+      <div class="page-header">
+        <div class="page-title">决策实验室</div>
+        <div class="page-sub">DecisionLab</div>
+      </div>
+
+      <!-- Filters -->
+      <div class="card" style="margin-bottom:16px">
+        <div class="form-row cols-4">
+          <div class="form-group">
+            <label class="form-label">Symbol</label>
+            <input v-model="filters.symbol" placeholder="e.g. BTCUSDT" @keyup.enter="loadTraces" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Strategy</label>
+            <input v-model="filters.strategy" placeholder="e.g. ma_cross" @keyup.enter="loadTraces" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Limit</label>
+            <select v-model.number="filters.limit">
+              <option :value="20">20</option>
+              <option :value="50">50</option>
+              <option :value="100">100</option>
+              <option :value="200">200</option>
+            </select>
+          </div>
+          <div class="form-group" style="justify-content:flex-end">
+            <button class="btn btn-primary btn-sm" @click="loadTraces" style="margin-top:auto">
+              <span v-if="loading" class="spinner"></span> Search
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Timeline Chart -->
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-title">DECISION TIMELINE</div>
+        <div ref="timelineRef" class="chart-box-sm"></div>
+      </div>
+
+      <!-- Strategy Stats -->
+      <div v-if="store.decisionStrategyStats.length > 0" class="card" style="margin-bottom:16px">
+        <div class="card-title">BY STRATEGY</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Strategy</th><th>Total</th><th>Approved</th><th>Denied</th><th>Reduced</th><th>Approval %</th></tr></thead>
+            <tbody>
+              <tr v-for="s in store.decisionStrategyStats" :key="s.strategy_name">
+                <td>{{ s.strategy_name }}</td>
+                <td>{{ s.total_signals }}</td>
+                <td class="text-green">{{ s.approved }}</td>
+                <td class="text-red">{{ s.denied }}</td>
+                <td class="text-yellow">{{ s.reduced }}</td>
+                <td>{{ s.approval_rate }}%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Signal Traces Table -->
+      <div class="card">
+        <div class="card-title">SIGNAL TRACES ({{ store.decisionTotal }})</div>
+        <div v-if="store.decisionTraces.length === 0" class="empty">No signal traces found</div>
+        <div class="table-wrap" v-else>
+          <table>
+            <thead>
+              <tr><th>Time</th><th>Symbol</th><th>Strategy</th><th>Direction</th><th>Source</th><th>Decision</th><th>Intent Status</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="t in store.decisionTraces" :key="t.trace_id">
+                <td>{{ fmtTime(t.timestamp_ms) }}</td>
+                <td>{{ t.symbol }}</td>
+                <td>{{ t.strategy_name }}</td>
+                <td><span class="badge" :class="t.direction === 'LONG' ? 'long' : 'short'">{{ t.direction }}</span></td>
+                <td style="color:var(--text-muted)">{{ t.source }}</td>
+                <td>
+                  <span v-if="t.decision" class="badge" :class="t.decision === 'APPROVED' ? 'pass' : (t.decision === 'DENIED' ? 'fail' : 'warn')">{{ t.decision }}</span>
+                  <span v-else class="text-muted">-</span>
+                </td>
+                <td>
+                  <span v-if="t.intent_status" class="badge" :class="t.intent_status === 'FILLED' ? 'filled' : (t.intent_status === 'FAILED' ? 'fail' : 'accepted')">{{ t.intent_status }}</span>
+                  <span v-else class="text-muted">-</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `,
+});
+
+// ── Strategies Page ───────────────────────────────────────────────────────────
+
+const StrategiesPage = defineComponent({
+  name: 'StrategiesPage',
+  setup() {
+    const loading = ref(false);
+
+    async function loadStrategies() {
+      loading.value = true;
+      try {
+        store.strategies = await get('/strategies/' + store.currentExchange + '?mode=' + store.currentMode);
+      } catch (e) {
+        addLog('WARN', 'Strategies load failed: ' + e.message);
+        store.strategies = [];
+      } finally {
+        loading.value = false;
+      }
+    }
+
+    async function toggleStrategy(s) {
+      const action = s.enabled ? 'pause' : 'resume';
+      const sid = s.strategy_id || s.name;
+      try {
+        await post('/strategies/' + store.currentExchange + '/' + sid + '/' + action + '?mode=' + store.currentMode);
+        addLog('INFO', 'Strategy ' + sid + ' ' + action + 'd');
+        await loadStrategies();
+      } catch (e) {
+        addLog('ERROR', 'Strategy ' + action + ' failed: ' + e.message);
+      }
+    }
+
+    onMounted(() => loadStrategies());
+
+    return { store, loading, loadStrategies, toggleStrategy };
+  },
+  template: `
+    <div>
+      <div class="page-header">
+        <div class="page-title">策略管理</div>
+        <div class="page-sub">StrategyLab</div>
+        <div style="margin-left:auto">
+          <button class="btn btn-ghost btn-sm" @click="loadStrategies"><span v-if="loading" class="spinner"></span> Refresh</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">REGISTERED STRATEGIES</div>
+        <div v-if="store.strategies.length === 0" class="empty">No strategies registered on this node</div>
+        <div class="table-wrap" v-else>
+          <table>
+            <thead><tr><th>Name</th><th>Instruments</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody>
+              <tr v-for="s in store.strategies" :key="s.strategy_id || s.name">
+                <td>{{ s.strategy_id || s.name }}</td>
+                <td style="color:var(--text-secondary)">{{ (s.instruments || []).join(', ') || '-' }}</td>
+                <td>
+                  <span class="badge" :class="s.enabled !== false ? 'running' : 'stopped'">{{ s.enabled !== false ? 'ACTIVE' : 'PAUSED' }}</span>
+                </td>
+                <td>
+                  <button class="btn btn-sm" :class="s.enabled !== false ? 'btn-warn' : 'btn-primary'" @click="toggleStrategy(s)">
+                    {{ s.enabled !== false ? 'Pause' : 'Resume' }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `,
+});
+
+// ── Alerts Page ───────────────────────────────────────────────────────────────
+
+const AlertsPage = defineComponent({
+  name: 'AlertsPage',
+  setup() {
+    const loading = ref(false);
+    const filter = reactive({ severity: '', status: '' });
+
+    async function loadAlerts() {
+      loading.value = true;
+      try {
+        let qs = '?limit=200';
+        if (filter.severity) qs += '&severity=' + filter.severity;
+        if (filter.status) qs += '&status=' + filter.status;
+        const res = await get('/alerts' + qs);
+        store.alerts = res.items || res || [];
+        store.alertsTotal = res.total || store.alerts.length;
+      } catch (e) {
+        addLog('ERROR', 'Alerts load failed: ' + e.message);
+      } finally {
+        loading.value = false;
+      }
+    }
+
+    async function ackAlert(alertId) {
+      try {
+        await post('/alerts/' + alertId + '/ack');
+        const a = store.alerts.find(x => x.alert_id === alertId);
+        if (a) a.status = 'acknowledged';
+      } catch (e) {
+        addLog('ERROR', 'Ack failed: ' + e.message);
+      }
+    }
+
+    async function dismissAlert(alertId) {
+      try {
+        await post('/alerts/' + alertId + '/dismiss');
+        const a = store.alerts.find(x => x.alert_id === alertId);
+        if (a) a.status = 'dismissed';
+      } catch (e) {
+        addLog('ERROR', 'Dismiss failed: ' + e.message);
+      }
+    }
+
+    onMounted(() => loadAlerts());
+
+    return { store, loading, filter, loadAlerts, ackAlert, dismissAlert, fmtTS, sevClass };
+  },
+  template: `
+    <div>
+      <div class="page-header">
+        <div class="page-title">告警中心</div>
+        <div class="page-sub">Alerts ({{ store.alertsTotal }})</div>
+        <div style="margin-left:auto">
+          <button class="btn btn-ghost btn-sm" @click="loadAlerts"><span v-if="loading" class="spinner"></span> Refresh</button>
+        </div>
+      </div>
+
+      <!-- Filters -->
+      <div class="card" style="margin-bottom:16px">
+        <div class="form-row cols-3">
+          <div class="form-group">
+            <label class="form-label">Severity</label>
+            <select v-model="filter.severity" @change="loadAlerts">
+              <option value="">All</option>
+              <option value="critical">Critical</option>
+              <option value="error">Error</option>
+              <option value="warning">Warning</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Status</label>
+            <select v-model="filter.status" @change="loadAlerts">
+              <option value="">All</option>
+              <option value="active">Active</option>
+              <option value="acknowledged">Acknowledged</option>
+              <option value="dismissed">Dismissed</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div v-if="store.alerts.length === 0" class="empty">No alerts</div>
+        <div class="table-wrap" v-else>
+          <table>
+            <thead><tr><th>Time</th><th>Severity</th><th>Type</th><th>Message</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody>
+              <tr v-for="a in store.alerts" :key="a.alert_id">
+                <td>{{ fmtTS(a.timestamp_ms) }}</td>
+                <td><span class="badge" :class="sevClass(a.severity)">{{ a.severity }}</span></td>
+                <td style="color:var(--text-secondary)">{{ a.alert_type || a.type }}</td>
+                <td>{{ a.message }}</td>
+                <td><span class="badge" :class="a.status === 'active' ? 'warn' : 'pass'">{{ a.status }}</span></td>
+                <td class="btn-group">
+                  <button v-if="a.status === 'active'" class="btn btn-ghost btn-sm" @click="ackAlert(a.alert_id)">Ack</button>
+                  <button v-if="a.status !== 'dismissed'" class="btn btn-ghost btn-sm" @click="dismissAlert(a.alert_id)">Dismiss</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `,
+});
+
+// ── Market Page ───────────────────────────────────────────────────────────────
+
+const MarketPage = defineComponent({
+  name: 'MarketPage',
+  setup() {
+    const loading = ref(false);
+    const selectedSymbol = ref('');
+    const interval = ref('1m');
+
+    async function loadSymbols() {
+      try {
+        store.marketSymbols = await get('/market/' + store.currentExchange + '/symbols?mode=' + store.currentMode);
+        if (store.marketSymbols.length > 0 && !selectedSymbol.value) {
+          selectedSymbol.value = store.marketSymbols[0];
+        }
+      } catch { store.marketSymbols = []; }
+    }
+
+    async function loadCandles() {
+      if (!selectedSymbol.value) return;
+      loading.value = true;
+      try {
+        store.marketCandles = await get('/market/' + store.currentExchange + '/candles?symbol=' + selectedSymbol.value + '&interval=' + interval.value + '&mode=' + store.currentMode);
+      } catch { store.marketCandles = []; }
+      finally { loading.value = false; }
+    }
+
+    onMounted(async () => {
+      await loadSymbols();
+      if (selectedSymbol.value) await loadCandles();
+    });
+
+    watch(selectedSymbol, () => { if (selectedSymbol.value) loadCandles(); });
+    watch(interval, () => { if (selectedSymbol.value) loadCandles(); });
+
+    return { store, loading, selectedSymbol, interval, loadCandles, fmtPrice, fmtTS };
+  },
+  template: `
+    <div>
+      <div class="page-header">
+        <div class="page-title">实时行情</div>
+        <div class="page-sub">MarketView</div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <div class="form-row cols-3">
+          <div class="form-group">
+            <label class="form-label">Symbol</label>
+            <select v-model="selectedSymbol">
+              <option v-for="s in store.marketSymbols" :key="s" :value="s">{{ s }}</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Interval</label>
+            <select v-model="interval">
+              <option value="1m">1m</option>
+              <option value="5m">5m</option>
+              <option value="15m">15m</option>
+              <option value="1h">1h</option>
+              <option value="4h">4h</option>
+              <option value="1d">1d</option>
+            </select>
+          </div>
+          <div class="form-group" style="justify-content:flex-end">
+            <button class="btn btn-primary btn-sm" @click="loadCandles" style="margin-top:auto">
+              <span v-if="loading" class="spinner"></span> Refresh
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">CANDLE DATA — {{ selectedSymbol }} ({{ interval }})</div>
+        <div v-if="store.marketCandles.length === 0" class="empty">No candle data</div>
+        <div class="table-wrap" v-else style="max-height:500px;overflow-y:auto">
+          <table>
+            <thead><tr><th>Time</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Volume</th></tr></thead>
+            <tbody>
+              <tr v-for="(c, i) in store.marketCandles.slice().reverse().slice(0, 100)" :key="i">
+                <td>{{ fmtTS(c.ts_open) }}</td>
+                <td>{{ fmtPrice(c.open) }}</td>
+                <td class="text-green">{{ fmtPrice(c.high) }}</td>
+                <td class="text-red">{{ fmtPrice(c.low) }}</td>
+                <td>{{ fmtPrice(c.close) }}</td>
+                <td style="color:var(--text-secondary)">{{ fmtPrice(c.volume, 0) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `,
+});
+
+// ── Audit Page ────────────────────────────────────────────────────────────────
+
+const AuditPage = defineComponent({
+  name: 'AuditPage',
+  setup() {
+    const loading = ref(false);
+
+    async function loadAudit() {
+      loading.value = true;
+      try {
+        const res = await get('/audit?limit=200');
+        store.auditEntries = res.items || res || [];
+      } catch { store.auditEntries = []; }
+      finally { loading.value = false; }
+    }
+
+    onMounted(() => loadAudit());
+
+    return { store, loading, loadAudit, fmtTS };
+  },
+  template: `
+    <div>
+      <div class="page-header">
+        <div class="page-title">审计日志</div>
+        <div class="page-sub">AuditView</div>
+        <div style="margin-left:auto">
+          <button class="btn btn-ghost btn-sm" @click="loadAudit"><span v-if="loading" class="spinner"></span> Refresh</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div v-if="store.auditEntries.length === 0" class="empty">No audit entries</div>
+        <div class="table-wrap" v-else>
+          <table>
+            <thead><tr><th>Time</th><th>Node</th><th>Action</th><th>Actor</th><th>Result</th><th>Reason</th></tr></thead>
+            <tbody>
+              <tr v-for="(e, i) in store.auditEntries" :key="i">
+                <td>{{ fmtTS(e.ts) }}</td>
+                <td>{{ e.node_id || '-' }}</td>
+                <td>{{ e.action }}</td>
+                <td style="color:var(--text-secondary)">{{ e.actor }}</td>
+                <td><span class="badge" :class="e.result === 'success' ? 'pass' : 'fail'">{{ e.result }}</span></td>
+                <td style="color:var(--text-muted);max-width:300px;overflow:hidden;text-overflow:ellipsis">{{ e.reason || '-' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `,
+});
+
+// ── Backtest Page ─────────────────────────────────────────────────────────────
+
+const BacktestPage = defineComponent({
+  name: 'BacktestPage',
+  setup() {
+    const btEquityRef = ref(null);
+    const btDdRef = ref(null);
+
+    async function runBacktest() {
+      store.btRunning = true;
+      store.btResult = null;
+      store.btError = null;
+      try {
+        store.btResult = await post('/backtest', store.bt);
+        nextTick(() => {
+          if (store.btResult && store.btResult.equity_curve) {
+            makeEquityChart(btEquityRef.value, store.btResult.equity_curve);
+            makeDrawdownChart(btDdRef.value, store.btResult.equity_curve);
+          }
+        });
+      } catch (e) {
+        store.btError = e.message;
+      } finally {
+        store.btRunning = false;
+      }
+    }
+
+    onMounted(() => {
+      if (store.btResult && store.btResult.equity_curve) {
+        nextTick(() => {
+          makeEquityChart(btEquityRef.value, store.btResult.equity_curve);
+          makeDrawdownChart(btDdRef.value, store.btResult.equity_curve);
+        });
+      }
+    });
+
+    return { store, btEquityRef, btDdRef, runBacktest, fmtPct };
+  },
+  template: `
+    <div>
+      <div class="page-header">
+        <div class="page-title">回测</div>
+        <div class="page-sub">BacktestView</div>
+      </div>
+
+      <!-- Config -->
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-title">BACKTEST PARAMETERS</div>
+        <div class="form-row cols-4">
+          <div class="form-group">
+            <label class="form-label">Strategy</label>
+            <input v-model="store.bt.strategy" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Instrument</label>
+            <input v-model="store.bt.instrument_id" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Interval</label>
+            <select v-model="store.bt.interval">
+              <option value="1m">1m</option>
+              <option value="5m">5m</option>
+              <option value="15m">15m</option>
+              <option value="1h">1h</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Leverage</label>
+            <input type="number" v-model.number="store.bt.leverage" min="1" max="100" />
+          </div>
+        </div>
+        <div class="form-row cols-4">
+          <div class="form-group">
+            <label class="form-label">Start Date</label>
+            <input type="date" v-model="store.bt.start" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">End Date</label>
+            <input type="date" v-model="store.bt.end" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Initial Balance</label>
+            <input type="number" v-model.number="store.bt.balance" />
+          </div>
+          <div class="form-group" style="justify-content:flex-end">
+            <button class="btn btn-primary" @click="runBacktest" :disabled="store.btRunning" style="margin-top:auto">
+              <span v-if="store.btRunning" class="spinner"></span> Run Backtest
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Error -->
+      <div v-if="store.btError" class="card" style="margin-bottom:16px;border-color:var(--red)">
+        <div style="color:var(--red)">Error: {{ store.btError }}</div>
+      </div>
+
+      <!-- Results -->
+      <div v-if="store.btResult">
+        <div class="backtest-metric-row">
+          <div class="bm-card"><div class="bm-label">TOTAL RETURN</div><div class="bm-value" :class="store.btResult.total_return_pct >= 0 ? 'text-green' : 'text-red'">{{ fmtPct(store.btResult.total_return_pct) }}</div></div>
+          <div class="bm-card"><div class="bm-label">MAX DRAWDOWN</div><div class="bm-value text-red">{{ fmtPct(-Math.abs(store.btResult.max_drawdown_pct)) }}</div></div>
+          <div class="bm-card"><div class="bm-label">WIN RATE</div><div class="bm-value">{{ store.btResult.win_rate_pct.toFixed(1) }}%</div></div>
+          <div class="bm-card"><div class="bm-label">TRADES</div><div class="bm-value">{{ store.btResult.num_trades }}</div></div>
+          <div class="bm-card"><div class="bm-label">SHARPE</div><div class="bm-value">{{ store.btResult.sharpe_ratio != null ? store.btResult.sharpe_ratio.toFixed(2) : '-' }}</div></div>
+          <div class="bm-card"><div class="bm-label">REJECTION RATE</div><div class="bm-value">{{ store.btResult.signal_rejection_rate_pct.toFixed(1) }}%</div></div>
         </div>
 
         <div class="grid-2">
           <div class="card">
-            <div class="card-title">权益曲线</div>
-            <div class="chart-box" ref="dashChart">
-              <div class="empty" v-if="!equityCurve.length">暂无权益数据 — 运行回测后可见</div>
-            </div>
+            <div class="card-title">EQUITY CURVE</div>
+            <div ref="btEquityRef" class="chart-box"></div>
           </div>
           <div class="card">
-            <div class="card-title">当前持仓</div>
-            <div v-if="positions.length">
-              <table>
-                <thead><tr>
-                  <th>标的</th><th>策略</th><th>方向</th><th class="text-right">数量</th><th class="text-right">均价</th><th class="text-right">浮盈</th>
-                </tr></thead>
-                <tbody>
-                  <tr v-for="p in positions.slice(0,8)" :key="p.instrument_id + p.strategy_id">
-                    <td class="text-blue">{{ p.instrument_id }}</td>
-                    <td class="text-muted">{{ p.strategy_id }}</td>
-                    <td><span class="badge" :class="p.side.toLowerCase()">{{ p.side }}</span></td>
-                    <td class="text-right">{{ p.quantity }}</td>
-                    <td class="text-right">{{ fmtUSD(p.avg_entry_price) }}</td>
-                    <td class="text-right" :class="pnlClass(p.unrealized_pnl)">{{ fmtUSD(p.unrealized_pnl) }}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <div class="empty" v-else>暂无持仓</div>
+            <div class="card-title">DRAWDOWN</div>
+            <div ref="btDdRef" class="chart-box"></div>
           </div>
         </div>
-
-        <!-- Recent orders -->
-        <div class="card">
-          <div class="card-title">最近订单</div>
-          <div class="table-wrap" v-if="orders.length">
-            <table>
-              <thead><tr>
-                <th>时间</th><th>标的</th><th>类型</th><th>方向</th><th class="text-right">数量</th><th class="text-right">价格</th><th>状态</th>
-              </tr></thead>
-              <tbody>
-                <tr v-for="o in orders.slice(0,8)" :key="o.client_order_id">
-                  <td class="text-muted">{{ fmtTS(o.ts_event) }}</td>
-                  <td class="text-blue">{{ o.instrument_id }}</td>
-                  <td class="text-muted">{{ o.order_type }}</td>
-                  <td><span class="badge" :class="o.side.toLowerCase()">{{ o.side }}</span></td>
-                  <td class="text-right">{{ o.quantity }}</td>
-                  <td class="text-right">{{ o.price ? fmtUSD(o.price) : '—' }}</td>
-                  <td><span class="badge" :class="o.status.toLowerCase()">{{ o.status }}</span></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div class="empty" v-else>暂无订单记录</div>
-        </div>
-      </div>
-
-      <!-- ════════════ POSITIONS ════════════ -->
-      <div v-show="page==='positions'">
-        <div class="page-header">
-          <div class="page-title">开仓持仓</div>
-          <div class="page-sub">{{ positions.length }} 个活跃持仓</div>
-        </div>
-        <div class="card">
-          <div class="table-wrap" v-if="positions.length">
-            <table>
-              <thead><tr>
-                <th>标的</th><th>策略</th><th>方向</th><th class="text-right">数量</th>
-                <th class="text-right">开仓均价</th><th class="text-right">浮动盈亏</th><th>止损价</th>
-              </tr></thead>
-              <tbody>
-                <tr v-for="p in positions" :key="p.instrument_id+p.strategy_id">
-                  <td class="text-blue">{{ p.instrument_id }}</td>
-                  <td class="text-muted">{{ p.strategy_id }}</td>
-                  <td><span class="badge" :class="p.side.toLowerCase()">{{ p.side }}</span></td>
-                  <td class="text-right">{{ p.quantity }}</td>
-                  <td class="text-right">{{ fmtUSD(p.avg_entry_price) }}</td>
-                  <td class="text-right" :class="pnlClass(p.unrealized_pnl)">{{ fmtUSD(p.unrealized_pnl) }}</td>
-                  <td class="text-muted">{{ p.stop_loss ? fmtUSD(p.stop_loss) : '—' }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div class="empty" v-else>暂无开仓持仓</div>
-        </div>
-      </div>
-
-      <!-- ════════════ ORDERS ════════════ -->
-      <div v-show="page==='orders'">
-        <div class="page-header">
-          <div class="page-title">订单记录</div>
-          <div class="page-sub">最近 {{ orders.length }} 笔</div>
-          <div style="margin-left:auto">
-            <button class="btn btn-ghost btn-sm" @click="fetchOrders()">刷新</button>
-          </div>
-        </div>
-        <div class="card">
-          <div class="table-wrap" v-if="orders.length">
-            <table>
-              <thead><tr>
-                <th>时间</th><th>订单ID</th><th>标的</th><th>策略</th><th>类型</th>
-                <th>方向</th><th class="text-right">数量</th><th class="text-right">价格</th><th>状态</th>
-              </tr></thead>
-              <tbody>
-                <tr v-for="o in orders" :key="o.client_order_id">
-                  <td class="text-muted">{{ fmtTS(o.ts_event) }}</td>
-                  <td class="text-muted" style="font-size:10px">{{ o.client_order_id.slice(-8) }}</td>
-                  <td class="text-blue">{{ o.instrument_id }}</td>
-                  <td class="text-muted">{{ o.strategy_id }}</td>
-                  <td>{{ o.order_type }}</td>
-                  <td><span class="badge" :class="o.side.toLowerCase()">{{ o.side }}</span></td>
-                  <td class="text-right">{{ o.quantity }}</td>
-                  <td class="text-right">{{ o.price ? fmtUSD(o.price) : '—' }}</td>
-                  <td><span class="badge" :class="o.status.toLowerCase()">{{ o.status }}</span></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div class="empty" v-else>暂无订单记录</div>
-        </div>
-      </div>
-
-      <!-- ════════════ RISK ════════════ -->
-      <div v-show="page==='risk'">
-        <div class="page-header">
-          <div class="page-title">风控引擎</div>
-        </div>
-
-        <div v-for="(risk, exchange) in riskData" :key="exchange" style="margin-bottom:16px">
-          <div class="card">
-            <div style="display:flex; align-items:center; gap:10px; margin-bottom:14px">
-              <div class="card-title" style="margin:0">{{ exchange }}</div>
-              <span class="badge" :class="risk.engine_state.toLowerCase()">{{ risk.engine_state }}</span>
-              <span class="text-muted" style="margin-left:auto; font-size:11px">
-                日盈亏: <span :class="pnlClass(risk.daily_pnl_pct)">{{ fmtPct(risk.daily_pnl_pct) }}</span>
-                &nbsp;·&nbsp;
-                保证金占用: {{ risk.margin_usage_pct.toFixed(1) }}%
-              </span>
-            </div>
-
-            <!-- Overall progress bars -->
-            <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:14px">
-              <div>
-                <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-muted); margin-bottom:4px">
-                  <span>日亏损</span><span>限制 -5%</span>
-                </div>
-                <div class="progress-bar" style="flex:none; width:100%; height:8px">
-                  <div class="progress-fill" :class="risk.daily_pnl_pct <= -4 ? 'fail' : 'pass'"
-                    :style="{width: Math.min(Math.abs(risk.daily_pnl_pct)/5*100,100)+'%'}"></div>
-                </div>
-              </div>
-              <div>
-                <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-muted); margin-bottom:4px">
-                  <span>保证金占用</span><span>限制 80%</span>
-                </div>
-                <div class="progress-bar" style="flex:none; width:100%; height:8px">
-                  <div class="progress-fill" :class="risk.margin_usage_pct >= 70 ? 'fail' : 'pass'"
-                    :style="{width: Math.min(risk.margin_usage_pct/80*100,100)+'%'}"></div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Rule list -->
-            <div v-for="r in risk.rules" :key="r.rule_id" class="risk-rule">
-              <span class="badge" :class="r.status.toLowerCase()" style="width:38px; text-align:center">{{ r.status }}</span>
-              <span class="risk-rule-name">{{ r.rule_id }} — {{ r.name }}</span>
-              <div class="progress-bar" v-if="r.current_value">
-                <div class="progress-fill" :class="r.status.toLowerCase()" :style="{width: ruleBarW(r)+'%'}"></div>
-              </div>
-              <span class="risk-rule-value" :class="r.status==='FAIL'?'text-red':r.status==='WARN'?'text-yellow':'text-muted'">
-                {{ r.current_value || '—' }}
-              </span>
-              <span class="risk-rule-limit">{{ r.limit || '' }}</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="empty" v-if="!Object.keys(riskData).length">
-          无法获取风控数据 — 节点未在进程内注册
-        </div>
-      </div>
-
-      <!-- ════════════ BACKTEST ════════════ -->
-      <div v-show="page==='backtest'">
-        <div class="page-header">
-          <div class="page-title">历史回测</div>
-        </div>
-
-        <div class="card" style="margin-bottom:16px">
-          <div class="card-title">参数配置</div>
-          <div class="form-row cols-4">
-            <div class="form-group">
-              <label class="form-label">策略</label>
-              <select v-model="bt.strategy"><option value="ma_cross">MA Cross</option></select>
-            </div>
-            <div class="form-group">
-              <label class="form-label">标的</label>
-              <input v-model="bt.instrument_id" placeholder="BTCUSDT" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">周期</label>
-              <select v-model="bt.interval">
-                <option>1m</option><option>5m</option><option>15m</option><option>1h</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label class="form-label">杠杆</label>
-              <input v-model.number="bt.leverage" type="number" min="1" max="100" />
-            </div>
-          </div>
-          <div class="form-row cols-4">
-            <div class="form-group">
-              <label class="form-label">开始日期</label>
-              <input v-model="bt.start" type="date" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">结束日期</label>
-              <input v-model="bt.end" type="date" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">初始资金 (USD)</label>
-              <input v-model.number="bt.balance" type="number" />
-            </div>
-            <div class="form-group" style="justify-content:flex-end; padding-top:18px">
-              <button class="btn btn-primary" @click="runBacktest()" :disabled="btRunning">
-                <span class="spinner" v-if="btRunning"></span>
-                {{ btRunning ? '运行中...' : '运行回测 →' }}
-              </button>
-            </div>
-          </div>
-          <div v-if="btError" style="color:var(--red); font-size:12px; margin-top:8px">错误: {{ btError }}</div>
-        </div>
-
-        <!-- Results -->
-        <div v-if="btResult">
-          <div class="backtest-metric-row">
-            <div class="bm-card">
-              <div class="bm-label">总收益</div>
-              <div class="bm-value" :class="pnlClass(btResult.total_return_pct)">{{ fmtPct(btResult.total_return_pct) }}</div>
-            </div>
-            <div class="bm-card">
-              <div class="bm-label">最大回撤</div>
-              <div class="bm-value text-red">-{{ Math.abs(btResult.max_drawdown_pct).toFixed(2) }}%</div>
-            </div>
-            <div class="bm-card">
-              <div class="bm-label">Sharpe</div>
-              <div class="bm-value" :class="btResult.sharpe_ratio > 1 ? 'text-green' : 'text-yellow'">
-                {{ btResult.sharpe_ratio != null ? btResult.sharpe_ratio.toFixed(3) : 'N/A' }}
-              </div>
-            </div>
-            <div class="bm-card">
-              <div class="bm-label">Sortino</div>
-              <div class="bm-value text-blue">{{ btResult.sortino_ratio != null ? btResult.sortino_ratio.toFixed(3) : 'N/A' }}</div>
-            </div>
-            <div class="bm-card">
-              <div class="bm-label">Calmar</div>
-              <div class="bm-value">{{ btResult.calmar_ratio != null ? btResult.calmar_ratio.toFixed(3) : 'N/A' }}</div>
-            </div>
-            <div class="bm-card">
-              <div class="bm-label">胜率</div>
-              <div class="bm-value text-green">{{ fmtPct(btResult.win_rate_pct) }}</div>
-            </div>
-            <div class="bm-card">
-              <div class="bm-label">交易次数</div>
-              <div class="bm-value">{{ btResult.num_trades }}</div>
-            </div>
-            <div class="bm-card">
-              <div class="bm-label">信号拒绝率</div>
-              <div class="bm-value text-yellow">{{ fmtPct(btResult.signal_rejection_rate_pct) }}</div>
-            </div>
-          </div>
-
-          <div class="grid-2">
-            <div class="card">
-              <div class="card-title">权益曲线</div>
-              <div class="chart-box" ref="btEquityChart">
-                <div class="empty" v-if="!btResult.equity_curve.length">无数据</div>
-              </div>
-            </div>
-            <div class="card">
-              <div class="card-title">回撤曲线</div>
-              <div class="chart-box" ref="btDdChart">
-                <div class="empty" v-if="!btResult.equity_curve.length">无数据</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- ════════════ SYSTEM ════════════ -->
-      <div v-show="page==='system'">
-        <div class="page-header">
-          <div class="page-title">系统控制</div>
-          <button class="btn btn-ghost btn-sm" style="margin-left:auto" @click="fetchNodes()">刷新</button>
-        </div>
-
-        <!-- Node cards -->
-        <div v-if="nodes.length">
-          <div class="node-card" v-for="n in nodes" :key="n.exchange">
-            <div class="node-card-header">
-              <span :class="'dot ' + nodeStateClass(n.state)"></span>
-              <span class="node-name">{{ n.exchange }}</span>
-              <span class="badge" :class="nodeStateClass(n.state)">{{ n.state }}</span>
-              <span class="node-mode">{{ n.mode }} 模式</span>
-              <span class="node-hb" v-if="n.heartbeat_ago_s != null">
-                心跳: {{ n.heartbeat_ago_s.toFixed(0) }}s 前
-              </span>
-            </div>
-
-            <!-- Connections -->
-            <div class="conn-grid">
-              <div class="conn-item">
-                <span :class="dotClass(n.connections?.market_ws)"></span> 行情 WS
-                <span style="color:var(--text-muted);font-size:10px;margin-left:4px">{{n.connections?.market_ws}}</span>
-              </div>
-              <div class="conn-item">
-                <span :class="dotClass(n.connections?.private_ws)"></span> 私有 WS
-                <span style="color:var(--text-muted);font-size:10px;margin-left:4px">{{n.connections?.private_ws}}</span>
-              </div>
-              <div class="conn-item">
-                <span :class="dotClass(n.connections?.redis)"></span> Redis
-                <span style="color:var(--text-muted);font-size:10px;margin-left:4px">{{n.connections?.redis}}</span>
-              </div>
-            </div>
-
-            <!-- Symbols + Uptime -->
-            <div style="margin:10px 0; display:flex; align-items:center; gap:10px; flex-wrap:wrap">
-              <span style="color:var(--text-muted); font-size:11px">订阅标的:</span>
-              <span v-for="sym in (n.symbols || [])" :key="sym"
-                style="background:var(--bg-card);border:1px solid var(--border);border-radius:4px;padding:1px 8px;font-size:11px;color:var(--accent)">
-                {{ sym }}
-              </span>
-              <span v-if="!(n.symbols || []).length" style="color:var(--text-muted);font-size:11px">—</span>
-              <span v-if="n.uptime_s != null" style="margin-left:auto;color:var(--text-muted);font-size:11px">
-                运行时长: {{ fmtUptime(n.uptime_s) }}
-              </span>
-            </div>
-
-            <!-- Commands -->
-            <div class="btn-group">
-              <button class="btn btn-ghost btn-sm" @click="askCommand(n.exchange, 'PAUSE')"
-                      :disabled="n.state !== 'RUNNING'">
-                ⏸ 暂停
-              </button>
-              <button class="btn btn-ghost btn-sm" @click="askCommand(n.exchange, 'RESUME')"
-                      :disabled="n.state !== 'DEGRADED'">
-                ▶ 恢复
-              </button>
-              <button class="btn btn-warn btn-sm" @click="askCommand(n.exchange, 'RESTART')">
-                ↺ 重启
-              </button>
-              <button class="btn btn-danger btn-sm" @click="askCommand(n.exchange, 'SHUTDOWN')">
-                ⏻ 关闭
-              </button>
-            </div>
-          </div>
-        </div>
-        <div class="empty" v-else>无节点在线</div>
-
-        <!-- Log stream -->
-        <div class="card" style="margin-top:16px">
-          <div style="display:flex; align-items:center; margin-bottom:10px">
-            <div class="card-title" style="margin:0">实时日志</div>
-            <div style="margin-left:auto; display:flex; gap:6px">
-              <div class="ws-status"><span :class="wsConnected?'dot ws':'dot ws off'"></span>WebSocket</div>
-              <button class="btn btn-ghost btn-sm" @click="clearLogs()">清空</button>
-            </div>
-          </div>
-          <div class="log-stream">
-            <div class="log-line" v-for="(l, i) in logs" :key="i">
-              <span class="log-ts">{{ l.ts }}</span>
-              <span :class="'log-lvl-' + l.level">{{ l.level.padEnd(5) }}</span>&nbsp;
-              <span class="log-msg">{{ l.msg }}</span>
-            </div>
-            <div class="empty" v-if="!logs.length">等待日志...</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- ════════════ TRADE RECORDS ════════════ -->
-      <div v-show="page==='trades'">
-        <div class="page-header">
-          <div class="page-title">交易记录</div>
-          <div class="page-sub">完整决策链：信号 → 风控 → 执行 → 结果</div>
-          <button class="btn btn-ghost btn-sm" style="margin-left:auto" @click="loadTrades()">刷新</button>
-        </div>
-
-        <!-- Summary cards -->
-        <div class="grid-4" v-if="tradeSummary()">
-          <div class="stat-card">
-            <div class="stat-label">已关闭交易</div>
-            <div class="stat-value">{{ tradeSummary().total }}</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">胜率</div>
-            <div class="stat-value text-green">{{ tradeSummary().win_rate }}%</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">净盈亏</div>
-            <div class="stat-value" :class="pnlClass(tradeSummary().total_pnl)">
-              {{ fmtUSD(tradeSummary().total_pnl) }}
-            </div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">开仓中</div>
-            <div class="stat-value text-blue">{{ trades.filter(t=>t.is_open).length }}</div>
-          </div>
-        </div>
-
-        <!-- Trade list -->
-        <div class="card">
-          <div class="table-wrap" v-if="trades.length">
-            <table>
-              <thead><tr>
-                <th>状态</th><th>标的</th><th>策略</th><th>方向</th>
-                <th>开仓时间</th><th class="text-right">成交均价</th>
-                <th class="text-right">净盈亏</th><th>AI干预</th><th></th>
-              </tr></thead>
-              <tbody>
-                <template v-for="t in trades" :key="t.trade_id">
-                  <tr @click="toggleTrade(t.trade_id)" style="cursor:pointer">
-                    <td>
-                      <span v-if="t.is_open" style="color:#ffa502;font-size:11px">● 持仓中</span>
-                      <span v-else style="color:#8892a4;font-size:11px">○ 已关闭</span>
-                    </td>
-                    <td class="text-blue">{{ t.instrument_id }}</td>
-                    <td class="text-muted">{{ t.strategy_id }}</td>
-                    <td><span class="badge" :class="t.side.toLowerCase()">{{ t.side }}</span></td>
-                    <td class="text-muted" style="font-size:11px">{{ fmtIso(t.open_time) }}</td>
-                    <td class="text-right">{{ fmtUSD(t.entry_price) }}</td>
-                    <td class="text-right" :class="t.net_pnl != null ? pnlClass(t.net_pnl) : ''">
-                      {{ t.net_pnl != null ? fmtUSD(t.net_pnl) : '持仓中' }}
-                    </td>
-                    <td>
-                      <span v-if="t.ai_action" style="color:#ffa502;font-size:11px">{{ t.ai_action }}</span>
-                      <span v-else style="color:var(--text-muted);font-size:11px">—</span>
-                    </td>
-                    <td style="color:var(--text-muted);font-size:11px">
-                      {{ tradesExpanded[t.trade_id] ? '▲' : '▼' }}
-                    </td>
-                  </tr>
-                  <!-- Expanded decision chain row -->
-                  <tr v-if="tradesExpanded[t.trade_id]" :key="t.trade_id+'_detail'">
-                    <td colspan="9" style="background:var(--bg-panel);padding:12px 16px">
-                      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;font-size:12px">
-                        <div>
-                          <div style="color:var(--text-muted);margin-bottom:4px">信号来源</div>
-                          <div>{{ t.signal_source }}</div>
-                        </div>
-                        <div>
-                          <div style="color:var(--text-muted);margin-bottom:4px">风控结果</div>
-                          <div :style="{color: t.risk_decision==='APPROVED'?'#00d4aa':t.risk_decision==='REDUCED'?'#ffa502':'#ff4757'}">
-                            {{ t.risk_decision }}
-                          </div>
-                        </div>
-                        <div>
-                          <div style="color:var(--text-muted);margin-bottom:4px">平仓价 / 时间</div>
-                          <div>{{ t.exit_price ? fmtUSD(t.exit_price) : '—' }}</div>
-                          <div style="color:var(--text-muted);font-size:10px">{{ t.close_time ? fmtIso(t.close_time) : '未平仓' }}</div>
-                        </div>
-                        <div>
-                          <div style="color:var(--text-muted);margin-bottom:4px">手续费 / 毛盈亏</div>
-                          <div>{{ t.commission != null ? fmtUSD(t.commission) : '—' }}</div>
-                          <div :class="t.realized_pnl != null ? pnlClass(t.realized_pnl) : ''">
-                            {{ t.realized_pnl != null ? fmtUSD(t.realized_pnl) : '—' }}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-                  </tr>
-                </template>
-              </tbody>
-            </table>
-          </div>
-          <div class="empty" v-else>暂无交易记录 — 开仓后显示决策链</div>
-        </div>
-      </div>
-
-      <!-- ════════════ PARAM CONFIG ════════════ -->
-      <div v-show="page==='config'">
-        <div class="page-header">
-          <div class="page-title">参数配置</div>
-          <div class="page-sub">运行时热更新 — 无需重启进程即可生效</div>
-          <button class="btn btn-ghost btn-sm" style="margin-left:auto;margin-right:8px" @click="resetConfig()">恢复默认</button>
-          <button class="btn btn-primary btn-sm" @click="saveConfig()" :disabled="configSaving">
-            <span class="spinner" v-if="configSaving"></span>
-            {{ configSaving ? '保存中...' : '保存' }}
-          </button>
-        </div>
-
-        <div v-if="runtimeConfig" class="card">
-          <div class="card-title">风控规则参数</div>
-          <div style="display:grid;gap:20px;margin-top:8px">
-            <div v-for="(val, key) in runtimeConfig.params" :key="key"
-                 style="display:grid;grid-template-columns:240px 1fr 80px;align-items:center;gap:16px">
-              <div>
-                <div style="font-size:13px;color:var(--text-primary)">{{ configLabel(key) }}</div>
-                <div style="font-size:11px;color:var(--text-muted)">范围: {{ configRange(key)[0] }} ~ {{ configRange(key)[1] }}%</div>
-              </div>
-              <div style="display:flex;align-items:center;gap:10px">
-                <input type="range"
-                  :min="configRange(key)[0]" :max="configRange(key)[1]" :step="0.1"
-                  v-model.number="configEdits[key]"
-                  style="flex:1;accent-color:var(--accent)"
-                />
-              </div>
-              <div>
-                <input type="number"
-                  :min="configRange(key)[0]" :max="configRange(key)[1]" :step="0.1"
-                  v-model.number="configEdits[key]"
-                  style="width:72px;text-align:right;padding:4px 6px;background:var(--bg-card);border:1px solid var(--border);border-radius:4px;color:var(--text-primary);font-size:13px"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
-            <div style="color:var(--text-muted);font-size:12px">
-              连接节点: {{ runtimeConfig.exchange }} · 修改后立即对新信号生效
-            </div>
-            <div style="display:flex;gap:8px">
-              <button class="btn btn-ghost btn-sm" @click="loadConfig()">刷新</button>
-              <button class="btn btn-ghost btn-sm" @click="resetConfig()">恢复默认</button>
-              <button class="btn btn-primary btn-sm" @click="saveConfig()" :disabled="configSaving">
-                {{ configSaving ? '保存中...' : '保存生效' }}
-              </button>
-            </div>
-          </div>
-        </div>
-        <div class="empty" v-else>节点未在线 — 请先启动 TradingNode</div>
-      </div>
-
-      <!-- ════════════ AI CONSOLE ════════════ -->
-      <div v-show="page==='ai'">
-        <div class="page-header">
-          <div class="page-title">AI 自治控制台</div>
-          <button class="btn btn-ghost btn-sm" style="margin-left:auto" @click="loadAI()">刷新</button>
-        </div>
-
-        <!-- Status cards -->
-        <div class="stats-grid" v-if="aiStatus">
-          <div class="stat-card">
-            <div class="stat-label">AI 引擎</div>
-            <div class="stat-value" :style="{color: aiStatus.enabled ? '#00d4aa' : '#ff4757'}">
-              {{ aiStatus.enabled ? '运行中' : '未启动' }}
-            </div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">Telegram</div>
-            <div class="stat-value" :style="{color: aiStatus.telegram_active ? '#00d4aa' : '#8892a4'}">
-              {{ aiStatus.telegram_active ? '已连接' : '未配置' }}
-            </div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">LLM</div>
-            <div class="stat-value" :style="{color: aiStatus.llm_active ? '#00d4aa' : '#8892a4'}">
-              {{ aiStatus.llm_active ? '已激活' : '规则模式' }}
-            </div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-label">待审批</div>
-            <div class="stat-value" :style="{color: aiStatus.pending_count > 0 ? '#ffa502' : '#8892a4'}">
-              {{ aiStatus.pending_count }}
-            </div>
-          </div>
-        </div>
-        <div class="empty" v-if="!aiStatus">AI 引擎未注册，请先启动 TradingNode</div>
-
-        <!-- Pending actions requiring approval -->
-        <div class="panel" v-if="aiDecisions.filter(d => d.status === 'PENDING').length > 0">
-          <div class="panel-header">⚠️ 待审批操作</div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>ID</th><th>级别</th><th>类型</th><th>原因</th><th>等待</th><th>操作</th></tr></thead>
-              <tbody>
-                <tr v-for="d in aiDecisions.filter(d => d.status === 'PENDING')" :key="d.action_id">
-                  <td><code style="font-size:0.8em">{{ d.action_id }}</code></td>
-                  <td><span :style="{color: d.tier===3?'#ff4757':d.tier===2?'#ffa502':'#00d4aa',fontWeight:'bold'}">T{{ d.tier }}</span></td>
-                  <td>{{ d.action_type }}</td>
-                  <td style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-muted)">{{ d.reasoning }}</td>
-                  <td style="color:var(--text-muted)">{{ d.age_s ? Math.round(d.age_s) + 's' : '-' }}</td>
-                  <td>
-                    <button class="btn btn-sm" style="background:#00d4aa;margin-right:4px" @click="approveAction(d.action_id)">✅ 批准</button>
-                    <button class="btn btn-sm btn-danger" @click="rejectAction(d.action_id)">❌ 拒绝</button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <!-- All recent decisions -->
-        <div class="panel" v-if="aiDecisions.length > 0">
-          <div class="panel-header">最近决策 ({{ aiDecisions.length }})</div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>ID</th><th>级别</th><th>类型</th><th>状态</th><th>原因</th></tr></thead>
-              <tbody>
-                <tr v-for="d in aiDecisions" :key="d.action_id">
-                  <td><code style="font-size:0.8em">{{ d.action_id }}</code></td>
-                  <td>T{{ d.tier }}</td>
-                  <td>{{ d.action_type }}</td>
-                  <td :style="{color: d.status==='EXECUTED'?'#00d4aa':d.status==='PENDING'?'#ffa502':'#8892a4'}">{{ d.status }}</td>
-                  <td style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-muted);font-size:0.85em">{{ d.reasoning }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <!-- Audit log -->
-        <div class="panel">
-          <div class="panel-header">审计日志（最近 20 条）</div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th style="width:100px">时间</th><th style="width:120px">事件</th><th>摘要</th></tr></thead>
-              <tbody>
-                <tr v-for="(entry, idx) in aiAuditLog" :key="idx">
-                  <td style="color:var(--text-muted);white-space:nowrap;font-size:0.85em">
-                    {{ entry.ts ? new Date(entry.ts).toLocaleTimeString('zh-CN', {hour12:false}) : '-' }}
-                  </td>
-                  <td style="white-space:nowrap">
-                    <span :style="{color: auditEventColor(entry.event_type)}">
-                      {{ auditEventIcon(entry.event_type) }} {{ auditEventLabel(entry.event_type) }}
-                    </span>
-                  </td>
-                  <td style="color:var(--text-secondary);font-size:0.85em;max-width:500px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
-                      :title="JSON.stringify(entry.data, null, 2)">
-                    {{ auditSummary(entry) }}
-                  </td>
-                </tr>
-                <tr v-if="!aiAuditLog.length">
-                  <td colspan="3" class="empty">暂无审计记录</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-
-    </main>
-  </div>
-
-  <!-- ── Confirm Dialog ────────────────────────────────────────── -->
-  <div class="modal-overlay" v-if="confirm.show" @click.self="confirm.show=false">
-    <div class="modal-box">
-      <div class="modal-title">{{ confirm.title }}</div>
-      <div class="modal-msg">{{ confirm.msg }}</div>
-      <div class="modal-actions">
-        <button class="btn btn-ghost" @click="confirm.show=false">取消</button>
-        <button class="btn btn-danger" @click="confirm.ok && confirm.ok()">确认</button>
       </div>
     </div>
-  </div>
+  `,
+});
 
-</div>
-`,
-}).mount('#app');
+// ── Settings Page ─────────────────────────────────────────────────────────────
+
+const SettingsPage = defineComponent({
+  name: 'SettingsPage',
+  setup() {
+    const loading = ref(false);
+
+    const configLabels = {
+      max_daily_loss_pct: '日最大亏损 % (R1)',
+      single_risk_pct: '单笔最大风险 % (R2)',
+      max_symbol_position_pct: '单品种最大仓位 % (R3)',
+      symbol_daily_loss_pct: '单品种日亏损 % (R4)',
+      max_margin_utilization: '保证金利用率上限 % (R5)',
+      same_dir_exposure_pct: '同向暴露上限 % (R6)',
+    };
+
+    const configRanges = {
+      max_daily_loss_pct: [0.1, 50],
+      single_risk_pct: [0.1, 20],
+      max_symbol_position_pct: [1, 100],
+      symbol_daily_loss_pct: [0.1, 20],
+      max_margin_utilization: [10, 100],
+      same_dir_exposure_pct: [1, 100],
+    };
+
+    async function loadConfig() {
+      loading.value = true;
+      try {
+        const data = await get('/config/' + store.currentExchange + '?mode=' + store.currentMode);
+        store.runtimeConfig = data;
+        store.configEdits = { ...data.params };
+      } catch (e) {
+        addLog('WARN', 'Config load failed: ' + e.message);
+      } finally {
+        loading.value = false;
+      }
+    }
+
+    async function saveConfig() {
+      store.configSaving = true;
+      try {
+        const params = {};
+        for (const [k, v] of Object.entries(store.configEdits)) {
+          params[k] = parseFloat(v);
+        }
+        const data = await put('/config/' + store.currentExchange + '?mode=' + store.currentMode, { params });
+        store.runtimeConfig = data;
+        store.configEdits = { ...data.params };
+        addLog('INFO', 'Risk config updated');
+      } catch (e) {
+        addLog('ERROR', 'Config save failed: ' + e.message);
+      } finally {
+        store.configSaving = false;
+      }
+    }
+
+    async function resetConfig() {
+      store.confirm = {
+        show: true,
+        title: 'Reset Config',
+        msg: 'Reset all risk parameters to defaults?',
+        ok: async () => {
+          store.confirm.show = false;
+          try {
+            const data = await del('/config/' + store.currentExchange + '/reset?mode=' + store.currentMode);
+            store.runtimeConfig = data;
+            store.configEdits = { ...data.params };
+            addLog('INFO', 'Config reset to defaults');
+          } catch (e) {
+            addLog('ERROR', 'Config reset failed: ' + e.message);
+          }
+        },
+      };
+    }
+
+    onMounted(() => loadConfig());
+
+    return { store, loading, configLabels, configRanges, loadConfig, saveConfig, resetConfig };
+  },
+  template: `
+    <div>
+      <div class="page-header">
+        <div class="page-title">配置管理</div>
+        <div class="page-sub">Settings</div>
+      </div>
+
+      <!-- Node Selector -->
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-title">NODE CONTEXT</div>
+        <div class="form-row cols-2">
+          <div class="form-group">
+            <label class="form-label">Exchange</label>
+            <select v-model="store.currentExchange" @change="loadConfig">
+              <option v-for="n in store.nodes" :key="n.exchange" :value="n.exchange">{{ n.exchange }} ({{ n.mode }})</option>
+              <option v-if="store.nodes.length === 0" value="binance">binance</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Mode</label>
+            <select v-model="store.currentMode" @change="loadConfig">
+              <option value="live">Live</option>
+              <option value="paper">Paper</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- Risk Config Editor -->
+      <div class="card">
+        <div class="card-title" style="display:flex;align-items:center;justify-content:space-between">
+          RUNTIME RISK PARAMETERS
+          <div class="btn-group">
+            <button class="btn btn-ghost btn-sm" @click="resetConfig">Reset</button>
+            <button class="btn btn-primary btn-sm" @click="saveConfig" :disabled="store.configSaving">
+              <span v-if="store.configSaving" class="spinner"></span> Save
+            </button>
+          </div>
+        </div>
+
+        <div v-if="!store.runtimeConfig && !loading" class="empty">Config not available. Node may not be running.</div>
+        <div v-if="store.runtimeConfig" style="display:grid;gap:12px">
+          <div v-for="(val, key) in store.configEdits" :key="key" class="form-row cols-2" style="margin-bottom:0">
+            <div class="form-group">
+              <label class="form-label">{{ configLabels[key] || key }}</label>
+            </div>
+            <div class="form-group">
+              <input type="number" v-model.number="store.configEdits[key]"
+                :min="configRanges[key] ? configRanges[key][0] : 0"
+                :max="configRanges[key] ? configRanges[key][1] : 100"
+                step="0.1" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Auth Section -->
+      <div class="card" style="margin-top:16px">
+        <div class="card-title">AUTHENTICATION</div>
+        <div style="display:flex;align-items:center;gap:12px">
+          <span style="color:var(--text-secondary)">Logged in with API Key</span>
+          <button class="btn btn-danger btn-sm" @click="doLogout">Logout</button>
+        </div>
+      </div>
+    </div>
+  `,
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 8. Logging helper
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function addLog(level, msg) {
+  const now = new Date().toLocaleTimeString('en-US', { hour12: false });
+  store.logs.unshift({ ts: now, level, msg });
+  if (store.logs.length > 200) store.logs.pop();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 9. Logout (global)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function doLogout() {
+  localStorage.removeItem('ztrade_api_key');
+  store.authenticated = false;
+  store.loginKey = '';
+  store.loginError = '';
+  wsManager.disconnect();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 10. Main App
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const app = createApp({
+  components: {
+    DashboardPage,
+    PositionsPage,
+    RiskPage,
+    DecisionsPage,
+    StrategiesPage,
+    AlertsPage,
+    MarketPage,
+    AuditPage,
+    BacktestPage,
+    SettingsPage,
+  },
+
+  setup() {
+    // ── Hash-based router ────────────────────────────────────
+    function hashNav() {
+      const h = location.hash.slice(2) || 'dashboard';
+      store.page = h;
+    }
+    window.addEventListener('hashchange', hashNav);
+    hashNav();
+
+    function nav(page) {
+      location.hash = '#/' + page;
+    }
+
+    // ── Computed ─────────────────────────────────────────────
+    const primaryNode = computed(() =>
+      store.nodes.find(n => n.state === 'RUNNING') || store.nodes[0] || null
+    );
+
+    const activeAlertCount = computed(() =>
+      store.alerts.filter(a => a.status === 'active').length
+    );
+
+    const pageTitle = computed(() => {
+      const titles = {
+        dashboard: '运维监控', positions: '仓位管理', risk: '风险大脑',
+        decisions: '决策实验室', strategies: '策略管理', alerts: '告警中心',
+        market: '实时行情', audit: '审计日志', backtest: '回测', settings: '配置管理',
+      };
+      return titles[store.page] || store.page;
+    });
+
+    // ── Data fetching ────────────────────────────────────────
+    async function fetchAll() {
+      await Promise.allSettled([
+        fetchNodes(),
+        fetchPositions(),
+        fetchOrders(),
+      ]);
+    }
+
+    async function fetchNodes() {
+      try {
+        store.nodes = await get('/nodes');
+        // Auto-set exchange from first node
+        if (store.nodes.length > 0 && !store.nodes.find(n => n.exchange === store.currentExchange)) {
+          store.currentExchange = store.nodes[0].exchange;
+          store.currentMode = store.nodes[0].mode || 'live';
+        }
+      } catch { addLog('ERROR', 'Failed to fetch nodes'); }
+    }
+
+    async function fetchPositions() {
+      try { store.positions = await get('/positions'); } catch { /* silent */ }
+    }
+
+    async function fetchOrders() {
+      try {
+        const data = await get('/orders?limit=50');
+        store.orders = Array.isArray(data) ? data.slice(0, 50) : [];
+      } catch { /* silent */ }
+    }
+
+    // ── Auth ─────────────────────────────────────────────────
+    async function doLogin() {
+      if (!store.loginKey.trim()) {
+        store.loginError = 'Please enter API Key';
+        return;
+      }
+      localStorage.setItem('ztrade_api_key', store.loginKey.trim());
+      try {
+        await api('GET', '/nodes');
+        store.authenticated = true;
+        store.loginError = '';
+        await fetchAll();
+        startWS();
+        store._pollTimer = setInterval(() => fetchAll(), 10000);
+      } catch (e) {
+        localStorage.removeItem('ztrade_api_key');
+        store.loginError = e.message.includes('Unauthorized') ? 'API Key incorrect' : 'Connection failed: ' + e.message;
+      }
+    }
+
+    // ── WebSocket ────────────────────────────────────────────
+    function startWS() {
+      wsManager.onSnapshot((msg) => {
+        store.wsSnapshot = msg;
+        const d = msg.data;
+        if (d.nodes) store.nodes = d.nodes;
+        if (d.positions) store.positions = d.positions;
+        if (d.portfolio) Object.assign(store.portfolio, d.portfolio);
+      });
+
+      wsManager.onEvent((msg) => {
+        addLog('INFO', '[' + msg.event_type + '] ' + JSON.stringify(msg.data).slice(0, 80));
+        if (msg.event_type === 'alert') {
+          // Add to alerts list
+          const data = msg.data;
+          if (data && data.alert_id) {
+            const exists = store.alerts.find(a => a.alert_id === data.alert_id);
+            if (!exists) store.alerts.unshift(data);
+          }
+        }
+        if (msg.event_type === 'order_filled') fetchOrders();
+      });
+
+      wsManager.connect();
+    }
+
+    // ── Commands ─────────────────────────────────────────────
+    function askCommand(exchange, type) {
+      const labels = { SHUTDOWN: 'Shutdown', RESTART: 'Restart', PAUSE: 'Pause', RESUME: 'Resume' };
+      store.confirm = {
+        show: true,
+        title: (labels[type] || type) + ' - ' + exchange,
+        msg: 'Send ' + type + ' command to node "' + exchange + '"?',
+        ok: () => sendCommand(exchange, type),
+      };
+    }
+
+    async function sendCommand(exchange, type) {
+      store.confirm.show = false;
+      const key = exchange + '_' + type;
+      store.cmdLoading[key] = true;
+      try {
+        const res = await post('/nodes/' + exchange + '/command', { type });
+        addLog('INFO', exchange + ': ' + type + ' -> ' + (res.message || 'OK'));
+        setTimeout(() => fetchNodes(), 1000);
+      } catch (e) {
+        addLog('ERROR', exchange + ': ' + type + ' failed - ' + e.message);
+      } finally {
+        store.cmdLoading[key] = false;
+      }
+    }
+
+    // Close position command
+    function closePosition(pos) {
+      store.confirm = {
+        show: true,
+        title: 'Close Position',
+        msg: 'Close ' + pos.side + ' ' + pos.quantity + ' ' + pos.instrument_id + '?',
+        ok: async () => {
+          store.confirm.show = false;
+          try {
+            await post('/nodes/' + store.currentExchange + '/command', {
+              type: 'CLOSE_POSITION',
+              payload: { instrument_id: pos.instrument_id, strategy_id: pos.strategy_id },
+            });
+            addLog('INFO', 'Close position command sent for ' + pos.instrument_id);
+          } catch (e) {
+            addLog('ERROR', 'Close position failed: ' + e.message);
+          }
+        },
+      };
+    }
+
+    // ── Lifecycle ────────────────────────────────────────────
+    onMounted(async () => {
+      if (!store.authenticated) return;
+      await fetchAll();
+      startWS();
+      store._pollTimer = setInterval(() => fetchAll(), 10000);
+    });
+
+    onUnmounted(() => {
+      clearInterval(store._pollTimer);
+      wsManager.disconnect();
+    });
+
+    return {
+      store,
+      nav,
+      doLogin,
+      doLogout,
+      askCommand,
+      closePosition,
+      primaryNode,
+      activeAlertCount,
+      pageTitle,
+      fmtUSD, fmtPct, fmtTS,
+      NAV_ITEMS,
+    };
+  },
+
+  template: `
+    <!-- Login Screen -->
+    <div v-if="!store.authenticated" class="login-screen">
+      <div class="login-box">
+        <div class="login-logo" style="margin-bottom:24px">
+          <div class="logo-mark" style="width:48px;height:48px;font-size:24px;margin:0 auto 12px">Z</div>
+          <div class="logo-text" style="font-size:20px">Z-<span>Trade</span></div>
+          <div style="color:var(--text-muted);font-size:12px;margin-top:6px">Trading Management System</div>
+        </div>
+        <div class="form-group" style="margin-bottom:16px">
+          <label class="form-label">API KEY</label>
+          <input type="password" v-model="store.loginKey" placeholder="Enter your API key..." @keyup.enter="doLogin" style="width:100%" />
+        </div>
+        <div v-if="store.loginError" style="color:var(--red);font-size:12px;margin-bottom:12px">{{ store.loginError }}</div>
+        <button class="btn btn-primary" @click="doLogin" style="width:100%">Connect</button>
+      </div>
+    </div>
+
+    <!-- Main Layout -->
+    <div v-else class="layout">
+      <!-- Sidebar -->
+      <div class="sidebar">
+        <div class="sidebar-logo">
+          <div class="logo-mark">Z</div>
+          <div class="logo-text">Z-<span>Trade</span></div>
+        </div>
+        <div class="sidebar-nav">
+          <template v-for="item in NAV_ITEMS" :key="item.key || item.section">
+            <div v-if="item.section" class="nav-section">{{ item.section }}</div>
+            <div v-else class="nav-item" :class="{ active: store.page === item.key }" @click="nav(item.key)">
+              <span class="nav-icon" v-html="item.icon"></span>
+              <span class="nav-label">{{ item.label }}</span>
+              <span v-if="item.key === 'alerts' && activeAlertCount > 0" class="nav-badge">{{ activeAlertCount }}</span>
+            </div>
+          </template>
+        </div>
+        <div class="sidebar-footer">
+          <div style="display:flex;align-items:center;gap:6px">
+            <span class="dot ws" :class="{ off: !store.wsConnected }"></span>
+            {{ store.wsConnected ? 'Live' : 'Offline' }}
+          </div>
+        </div>
+      </div>
+
+      <!-- Main Content -->
+      <div class="main">
+        <!-- Top Bar -->
+        <div class="topbar">
+          <div class="topbar-title">{{ pageTitle }}</div>
+          <div class="topbar-spacer"></div>
+
+          <!-- Node Selector -->
+          <select v-if="store.nodes.length > 0" style="font-size:11px;padding:4px 8px;background:var(--bg-card);border-color:var(--border);color:var(--text-secondary);border-radius:4px"
+            :value="store.currentExchange"
+            @change="store.currentExchange = $event.target.value; localStorage.setItem('ztrade_exchange', $event.target.value)">
+            <option v-for="n in store.nodes" :key="n.node_id" :value="n.exchange">{{ n.exchange }} ({{ n.mode }})</option>
+          </select>
+
+          <!-- Node Chip -->
+          <div class="node-chip" v-if="primaryNode">
+            <span class="dot" :class="stateClass(primaryNode.state)"></span>
+            <span>{{ primaryNode.exchange }}</span>
+            <span style="color:var(--text-muted)">{{ primaryNode.mode }}</span>
+          </div>
+
+          <!-- WS Status -->
+          <div class="ws-status">
+            <span class="dot ws" :class="{ off: !store.wsConnected }"></span>
+            {{ store.wsConnected ? 'WS' : 'WS Off' }}
+          </div>
+        </div>
+
+        <!-- HALTED Banner -->
+        <div v-if="primaryNode && primaryNode.risk_state === 'HALTED'" style="background:var(--red-dim);border-bottom:1px solid var(--red);padding:8px 20px;display:flex;align-items:center;gap:8px;font-size:12px">
+          <span class="badge halted alert-blink">HALTED</span>
+          <span style="color:var(--red)">Risk engine is HALTED. Trading is paused.</span>
+          <span style="flex:1"></span>
+          <button class="btn btn-warn btn-sm" @click="nav('risk')">View Risk</button>
+        </div>
+
+        <!-- Page Content -->
+        <div class="content">
+          <DashboardPage v-if="store.page === 'dashboard'" />
+          <PositionsPage v-else-if="store.page === 'positions'" @close-position="closePosition" />
+          <RiskPage v-else-if="store.page === 'risk'" />
+          <DecisionsPage v-else-if="store.page === 'decisions'" />
+          <StrategiesPage v-else-if="store.page === 'strategies'" />
+          <AlertsPage v-else-if="store.page === 'alerts'" />
+          <MarketPage v-else-if="store.page === 'market'" />
+          <AuditPage v-else-if="store.page === 'audit'" />
+          <BacktestPage v-else-if="store.page === 'backtest'" />
+          <SettingsPage v-else-if="store.page === 'settings'" />
+          <div v-else class="empty">Page not found: {{ store.page }}</div>
+        </div>
+      </div>
+
+      <!-- Confirm Dialog -->
+      <div v-if="store.confirm.show" class="modal-overlay" @click.self="store.confirm.show = false">
+        <div class="modal-box">
+          <div class="modal-title">{{ store.confirm.title }}</div>
+          <div class="modal-msg">{{ store.confirm.msg }}</div>
+          <div class="modal-actions">
+            <button class="btn btn-ghost" @click="store.confirm.show = false">Cancel</button>
+            <button class="btn btn-danger" @click="store.confirm.ok && store.confirm.ok()">Confirm</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `,
+});
+
+app.mount('#app');
