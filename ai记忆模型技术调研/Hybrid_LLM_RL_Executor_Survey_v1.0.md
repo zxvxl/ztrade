@@ -86,9 +86,11 @@ class TradingExecutionEnv(gym.Env):
 # 在 AITradingSystem.run_decision_cycle 中：
 decision = self.ta_graph.propagate(...)   # LLM 高层
 execution_result = self.rl_executor.execute(decision)  # RL 精细执行
+```
 
 融合方式：在 run_decision_cycle 的执行阶段插入 RLExecutor，几乎不改动上层逻辑。
-6. 优缺点分析
+
+## 6. 优缺点分析
 优点：
 
 执行精度大幅提升，真实 PnL 直接受益
@@ -99,7 +101,7 @@ execution_result = self.rl_executor.execute(decision)  # RL 精细执行
 模型稍重（但 SAC 实时推理 <150ms）
 缓解：用历史 tick 数据预训练 + 小模型蒸馏
 
-7. 与现有 Python 系统融合
+## 7. 与现有 Python 系统融合
 
 在 AITradingSystem 类中加入 self.rl_executor = HybridRLExecutor()
 run_decision_cycle 中：LLM 决策后立即调用 self.rl_executor.execute(decision)

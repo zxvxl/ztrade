@@ -96,9 +96,11 @@ schedule.every().day.at("23:00").do(self.ama.run_daily_championship)
 
 # 启动时：
 schedule.run_pending()
+```
 
 融合方式：完全独立模块，每天离线运行，只在胜出时热更新主系统（零侵入）。
-6. 优缺点分析
+
+## 6. 优缺点分析
 优点：
 
 真正实现“永不退化”，每天自动进化
@@ -109,7 +111,7 @@ schedule.run_pending()
 初始变体需人工定义模板
 缓解：用 Docker 集群 + 限 5 个变体起步
 
-7. 与现有 Python 系统融合
+## 7. 与现有 Python 系统融合
 
 在 AITradingSystem 中加入 self.ama = AgentMarketArena(self)
 每天 23:00 自动触发

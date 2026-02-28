@@ -42,6 +42,7 @@ GitHub（完整开源代码）：https://github.com/WujiangXu/A-mem
     "last_access": "2026-02-28",
     "version": 2   // 自动迭代版本
   }
+  ```
   动态进化机制：
 Merge：相似交易自动合并成“模式库”。
 Link：建立因果/对比关系（“牛市有效 vs 熊市失效”）。
@@ -49,7 +50,7 @@ Promote / Demote：根据真实 PNL 和复用次数自动升降层级。
 Forget：低 impact + 长时间未访问的记忆自动弱化/删除（带用户审核开关）。
 
 可靠 vs 待验证：A-MEM 内置审计 Agent，每季度自动生成报告：“以下 12 条记忆矛盾/样本不足，建议人工确认或自动合并”。
-3. 框架架构（Architecture）
+## 3. 框架架构（Architecture）
 新交易/反思 → Note Constructor Agent
         ↓
 [Memory Graph Store] ←→ Neo4j（知识图谱） + Qdrant（向量快速检索）
@@ -66,7 +67,7 @@ Forget：低 impact + 长时间未访问的记忆自动弱化/删除（带用户
 检索：不全量！先向量粗召回 → 图谱扩展关联链 → Agent 精选 Top-8。
 与 FinMem 融合：把 FinMem 的 3 层直接映射到 A-MEM 的动态层级，A-MEM 负责“跨层自动迁移”。
 
-. 详细流程（Workflow）
+## 4. 详细流程（Workflow）
 
 历史注入：你的交易模板 → 批量转为 Note，初始链接由 LLM 抽取。
 决策循环：
@@ -78,8 +79,9 @@ LLM 结合网络输出决策 + 引用路径（可解释性极高）。
 Organizer Agent 运行：分析与现有记忆的关系 → 执行 merge/link 等操作。
 
 季度/每周审计：专用 Audit Agent 输出 Markdown 报告，用户一键确认。
-5. 代码框架（Python 最小可运行骨架）
 
+## 5. 代码框架（Python 最小可运行骨架）
+```python
 # amem_agent.py （与 FinMem 无缝对接）
 from langchain_community.graphs import Neo4jGraph
 from langchain.vectorstores import Qdrant
@@ -123,12 +125,12 @@ class AMemAgent:
 # decision = amem_agent.decide(market)
 # amem_agent.add_trade_note(decision)   # 自动反思 + 进化
 # amem_agent.evolve()                   # 定期调用
-
+```
 
 GitHub 直接 Fork：https://github.com/WujiangXu/A-mem
 只需改 note_constructor.py 适配你的交易模板即可。
 
-6. 优缺点分析
+## 6. 优缺点分析
 优点：
 
 记忆真正“活起来”，自动发现模式、消除冗余、构建知识网络。
@@ -142,7 +144,7 @@ GitHub 直接 Fork：https://github.com/WujiangXu/A-mem
 初始链接成本 → 批量处理历史交易一次搞定。
 过度合并风险 → 加用户审核阈值 + impact_score 安全阀。
 
-7. 与现有 Python 交易系统融合方式
+## 7. 与现有 Python 交易系统融合方式
 
 与 FinMem 组合：FinMem 负责日常分层检索，A-MEM 负责每周进化（LangGraph 状态机串联）。
 替换点：在策略模块调用 amem_agent.decide()，事后 amem_agent.add_trade_note() + evolve()。

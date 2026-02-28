@@ -100,10 +100,12 @@ class MountainLionVision:
 chart_path = vision.generate_chart(current_df)
 visual_report = vision.analyze_chart(chart_path, market_context)
 # 然后 visual_report 作为额外输入传给整个 graph
+```
 
 GitHub 直接 Fork：https://github.com/Stanford-Vision/MountainLion
 示例文件夹 trading_integration/ 已提供 LangGraph hook，只需替换数据源为你的 ccxt/Backtrader df 即可。
-6. 优缺点分析
+
+## 6. 优缺点分析
 优点：
 
 真正实现“看图决策”，大幅提升形态识别能力（人类交易员核心技能）。
@@ -117,7 +119,7 @@ GitHub 直接 Fork：https://github.com/Stanford-Vision/MountainLion
 图像生成开销 → 缓存最近 3 张图 + 异步生成。
 幻觉风险 → 视觉输出必须结构化 JSON + 与数值指标交叉验证。
 
-7. 与现有 Python 交易系统融合方式
+## 7. 与现有 Python 交易系统融合方式
 
 插入点：在 TradingAgents 的 Technical Analyst 角色前增加 MountainLion 预处理步骤（1 行代码调用）。
 完整链路：市场数据 → MountainLion 看图 → A-MEM 视觉记忆检索 → TradingAgents 团队决策 → FinMem 存储反思。
@@ -125,7 +127,6 @@ GitHub 直接 Fork：https://github.com/Stanford-Vision/MountainLion
 实盘：每分钟/每小时生成实时图，异步视觉分析。
 个性化进化：每 50 笔交易后，用新截图 + PNL 做 LoRA 增量微调（HuggingFace PEFT，30 分钟完成）。
 
-
-文档使用建议
+## 文档使用建议
 直接保存为 MountainLion_Survey_v1.0.md。
 至此，记忆（FinMem+A-MEM）+ 团队决策（TradingAgents）+ 视觉感知（MountainLion） 已形成完整“交易分身”核心。

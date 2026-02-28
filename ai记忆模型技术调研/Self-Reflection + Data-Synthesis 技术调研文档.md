@@ -85,9 +85,11 @@ class SynthRefEngine:
 # 融合到现有系统：
 # 在 AITradingSystem.run_decision_cycle 结束后：
 self.synthref.reflect_and_synthesize(decision)
+```
 
 融合方式：在 store_trade 或 add_trade_note 后自动调用，几乎零侵入。
-6. 优缺点分析
+
+## 6. 优缺点分析
 优点：
 
 彻底解决数据饥饿，系统进化速度指数级提升
@@ -98,7 +100,7 @@ self.synthref.reflect_and_synthesize(decision)
 合成数据质量依赖 LLM（用结构化 prompt + 验证缓解）
 缓解：每周人工抽样审核 10% 合成数据
 
-7. 与现有 Python 系统融合
+## 7. 与现有 Python 系统融合
 
 在 AITradingSystem 中加入 self.synthref = SynthRefEngine()
 每笔交易后自动调用 self.synthref.reflect_and_synthesize(decision)

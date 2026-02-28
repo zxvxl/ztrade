@@ -87,8 +87,10 @@ class RLGuidedRetriever:
 self.rl_retriever = RLGuidedRetriever()
 relevant = self.rl_retriever.retrieve(market_data)  # 替换原有 retrieve
 # 每周调用 self.rl_retriever.train_weekly(trade_logs)
+```
 融合方式：无缝替换 A-MEM/FINMEM 的 retrieve 方法，训练部分完全离线。
-6. 优缺点分析
+
+## 6. 优缺点分析
 优点：
 
 用真实盈亏驱动记忆进化，长期性能持续提升
@@ -99,7 +101,7 @@ relevant = self.rl_retriever.retrieve(market_data)  # 替换原有 retrieve
 每周训练需 5-10 分钟
 缓解：用模拟数据预训练 + 小批量 PPO
 
-7. 与现有 Python 系统融合
+## 7. 与现有 Python 系统融合
 
 在 main.py 的 AITradingSystem 中加入 self.rl_retriever = RLGuidedRetriever()
 run_decision_cycle 中替换检索调用

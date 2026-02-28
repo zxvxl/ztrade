@@ -64,13 +64,16 @@ class PAMU:
 # 融合到现有系统（1 行修改）：
 # 在 AMemAgent.retrieve_network 中：
 relevant = pamu.filter_retrieve(current_market, self.base_retriever)
+```
 
 融合方式：直接插在 A-MEM/FINMEM 检索层，几乎零侵入。
-6. 优缺点分析
+
+## 6. 优缺点分析
 优点：个性化极强、实现简单、延迟极低
 缺点：初始需要标注 emotion（可 AI 自动补）
 缓解：与 A-MEM 结合后自动进化 preference
-7. 与现有 Python 系统融合
+
+## 7. 与现有 Python 系统融合
 
 在 HybridTradingSystem 中加 self.pamu = PAMU()
 每次 run_decision_cycle 后调用 self.pamu.update_after_trade(decision)

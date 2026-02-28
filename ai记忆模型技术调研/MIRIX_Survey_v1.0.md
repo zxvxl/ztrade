@@ -93,9 +93,11 @@ class MIRIXMemory:
 # 在 AMemAgent 或 HybridTradingSystem 中替换为：
 self.memory = MIRIXMemory()
 relevant = self.memory.retrieve(current_market, preferred_layers=["episodic", "semantic", "procedural"])
+```
 
 融合方式：可完全替换 FinMem/A-MEM 的存储层，也可作为补充（双写模式），Router 自动调用 PAMU + RL-Guided。
-6. 优缺点分析
+
+## 6. 优缺点分析
 优点：
 
 记忆分类极细，检索更精准、维护更清晰
@@ -106,7 +108,7 @@ relevant = self.memory.retrieve(current_market, preferred_layers=["episodic", "s
 6 个存储稍复杂
 缓解：用 LangGraph 统一管理，Router 隐藏复杂度
 
-7. 与现有 Python 系统融合
+## 7. 与现有 Python 系统融合
 
 在 AITradingSystem 中替换原有 memory 为 self.memory = MIRIXMemory()
 所有 retrieve/store 调用通过 MIRIX Router

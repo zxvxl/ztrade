@@ -106,9 +106,11 @@ class HybridTradingSystem:
 # 新版：
 system = HybridTradingSystem()
 system.run_decision_cycle(current_market)
+```
 GitHub 直接 Fork：https://github.com/TauricResearch/TradingAgents
 v0.2.0 已内置多 LLM + LangGraph，只需改 memory_hook.py 接入你的 FinMem/A-MEM 即可。
-6. 优缺点分析
+
+## 6. 优缺点分析
 优点：
 
 团队协作极大降低幻觉（辩论机制）。
@@ -122,7 +124,7 @@ v0.2.0 已内置多 LLM + LangGraph，只需改 memory_hook.py 接入你的 FinM
 配置稍复杂 → 官方示例 + LangGraph 一键启动。
 成本 → 本地 Ollama + Qwen2.5 几乎免费。
 
-7. 与现有 Python 交易系统融合方式
+## 7. 与现有 Python 交易系统融合方式
 
 替换点：策略模块完全替换为 HybridTradingSystem.run_decision_cycle()。
 回测：Backtrader/Zipline 包装 TradingAgentsGraph，历史数据严格截止。
@@ -134,5 +136,5 @@ TradingAgents → 提供团队决策执行。
 实盘：ccxt 执行 + 人类 override（Manager Agent 可暂停等待人工确认）。
 下一步自然扩展：接入 MountainLion（Technical Analyst 直接“看图”）。
 
-文档使用建议
+## 文档使用建议
 至此，记忆层（FinMem + A-MEM）+ 决策层（TradingAgents） 已完整，形成闭环系统。

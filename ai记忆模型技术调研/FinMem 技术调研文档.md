@@ -127,11 +127,12 @@ decision = agent.decide(current_market)
 if decision['confidence'] >= 70:
     execute_order(decision)
 agent.store_trade(decision)  # 自动反思更新
+```
 
 GitHub 直接 Fork：https://github.com/pipiku915/FinMem-LLM-StockTrading
 修改 data_loader.py 接入你的 ccxt/Backtrader 数据源即可。
 
-6. 优缺点分析
+## 6. 优缺点分析
 优点：
 
 记忆可解释、可追溯（每笔决策可看到引用哪条历史经验）。
@@ -145,7 +146,7 @@ GitHub 直接 Fork：https://github.com/pipiku915/FinMem-LLM-StockTrading
 LLM 幻觉风险 → 用结构化输出 + 风控拦截缓解。
 向量库容量 → Qdrant 支持百万级，足够个人 10 年交易记录。
 
-7. 与现有 Python 交易系统融合方式
+## 7. 与现有 Python 交易系统融合方式
 
 替换点：strategies/ 目录下新建 ai_finmem_strategy.py，在主循环中 signal = finmem_agent.decide(...)。
 回测：Backtrader/ Zipline 包装成 Gym-like 环境，历史数据严格截止决策时刻。
