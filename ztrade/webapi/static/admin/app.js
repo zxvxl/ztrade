@@ -270,6 +270,25 @@ const store = reactive({
 
   // Poll timer
   _pollTimer: null,
+
+  // Toast notifications
+  toasts: [],
+
+  // Show toast notification
+  showToast(title, message, type = 'info', duration = 5000) {
+    const id = Date.now();
+    this.toasts.unshift({ id, title, message, type, duration });
+    setTimeout(() => {
+      const idx = this.toasts.findIndex(t => t.id === id);
+      if (idx !== -1) this.toasts.splice(idx, 1);
+    }, duration);
+  },
+
+  // Dismiss toast
+  dismissToast(id) {
+    const idx = this.toasts.findIndex(t => t.id === id);
+    if (idx !== -1) this.toasts.splice(idx, 1);
+  },
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
